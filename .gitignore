@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+/EyeBreak/EyeBreak.json
+/EyeBreak/EyeBreak-*.log
