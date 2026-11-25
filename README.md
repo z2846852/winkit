@@ -1,26 +1,44 @@
-# WinKit
+# WinKit · v0.1.0
 
-个人 Windows 桌面小工具集合。每个工具独立目录、独立运行，优先绿色免安装、低依赖、离线可用。
+个人 Windows 桌面小工具集合。绿色免安装、本地优先、统一管理。支持联网安装可选 pip 依赖，无需管理员权限（仍须遵守设备安全策略）。
+
+## 快速开始
+
+1. 使用 Windows 10/11、Python 3.9+（含 tkinter 和 pip）。建议 Python 3.11/3.12 x64。
+2. [下载完整仓库 ZIP](https://github.com/z2846852/winkit/archive/refs/heads/main.zip)，解压到可写目录，双击根目录的 [WinKit.pyw](https://github.com/z2846852/winkit/blob/main/WinKit.pyw)。私有仓库须登录有权限的 GitHub 账户。
+3. 也可使用已认证的 Git：`git clone https://github.com/z2846852/winkit.git`，以后在管理器中检查和应用快进更新。
+4. 默认不需要额外依赖。需要 WinKit 托盘或 NoiseWatch 时，在总览点击“安装可选依赖”，安装后重启。依赖安装到本地 .winkit/deps（pystray、Pillow、numpy、sounddevice），不修改全局 Python 安装。
+5. 如双击没有反应，在 PowerShell 中运行 `python WinKit.pyw` 查看错误。
 
 ## 工具列表
 
-| 工具 | 版本 | 功能 | 下载 |
-| --- | --- | --- | --- |
-| [EyeBreak](EyeBreak/) | v2.1 | 静音护眼计时器，独立倒计时、呼吸渐变屏幕边框、托盘运行 | [下载 Python 脚本](https://github.com/z2846852/winkit/raw/refs/heads/main/EyeBreak/EyeBreak.pyw) |
+| 工具 | 功能 |
+| --- | --- |
+| [EyeBreak v2.1](EyeBreak/EyeBreak.pyw) | 静音护眼计时、独立倒计时、呼吸渐变边框；保留已验证版本、独立运行 |
+| DevClip | 64 位整数 / 位解析、JSON、Windows/WSL 路径、UTF-8 C 字节数组 |
+| NetWatch | 代理端口、DNS、TCP、直连及代理 HTTPS 测试；可选每分钟监控 |
+| TimeTrace | 前台进程使用时长；空闲排除、SQLite 本地保存、JSON 导出 |
+| DevMonitor | 复用 Windows SSH 配置，读取 Ubuntu uptime、内存、磁盘和进程；可选每分钟监控 |
+| GitDoctor | Git 对象、异常 tmp_obj_*、worktree、工作区只读扫描 |
+| EnglishBar | 本地句库、TXT 导入、桌面置顶句子 |
+| NoiseWatch | 麦克风相对电平 dBFS 与实时频谱；不录音、不上传 |
 
-## EyeBreak 使用方法
+## 使用和隐私
 
-1. Windows 10/11，Python 3.8+（含 tkinter）。无需 pip、无需安装程序。
-2. 下载 `EyeBreak.pyw` 到可写目录，双击运行；也可用 `pythonw.exe EyeBreak.pyw` 启动。
-3. 默认远眺 20 分钟/20 秒、眨眼闭目 30 分钟/15 秒、起身 60 分钟/120 秒；周期均可调整。边框颜色、透明度、宽度、柔和度、呼吸周期和范围均可设置。
-4. 隐藏后可双击托盘恢复。配置 `EyeBreak.json` 和诊断日志保留在本地。
+- 管理器内的监控和麦克风默认关闭，手动启动。TimeTrace 仅保存进程文件名、日期和近似使用时长；不记录窗口标题、键盘或截图。
+- NoiseWatch 仅在明确启动后采样，未校准麦克风不能测准确 dB SPL。
+- DevMonitor 需要系统 ssh、已验证的主机密钥和免交互认证；GitDoctor 需要系统 Git。GitDoctor 不自动删除任何内容。
+- 管理器的 .winkit 目录保存本地数据、依赖和日志，EyeBreak 保留自身 JSON 配置。
+- 私有仓库更新仅支持已认证的 Git 工作副本；ZIP 下载版本可手动下载新版覆盖程序文件，不覆盖本地配置。管理器只允许 main 干净工作区的快进更新，不保存令牌。更新后重启。
+- EyeBreak 仍独立运行，使用原有托盘退出。管理器退出不会强制终止 EyeBreak。
+- v0.1.0 为首版集成；除 EyeBreak v2.1 外，尚未在真实 Windows 桌面实测。当前未实现全局快捷键、开机自启、统一光晕通知或自动同步个人 GitHub 数据。
 
-v2.1：修复托盘恢复窗口崩溃；用户已确认可用。周期是可调休息提醒，并非医学硬性标准。
+## EyeBreak 独立使用
 
-## 后续维护约定
+[下载 EyeBreak.pyw](https://github.com/z2846852/winkit/raw/refs/heads/main/EyeBreak/EyeBreak.pyw)，双击即可运行（Python 3.8+，无需额外依赖）。默认远眺 20 分钟/20 秒、眨眼闭目 30 分钟/15 秒、起身 60 分钟/120 秒，均可调整；周期并非医学硬性标准。隐藏后双击托盘恢复。v2.1 修复托盘恢复崩溃，用户已验证可用。
 
-- 一个应用一个独立目录，保留稳定的入口文件名。
-- 根 README 维护工具索引、版本和直接下载链接。
-- 优先 Python 标准库 `.pyw`，尽量不要求管理员权限或第三方依赖；遵守所在设备的安全策略。
-- 本地个人配置、崩溃日志和缓存不提交；更新工具时保留已有配置兼容性。
-- 默认在 main 维护已确认可用的版本，不将未经验证的功能冒充已实测。
+## 维护约定
+
+- 独立工具保留稳定入口；管理器内功能先以单文件集成，后续按需拆分。
+- 默认 main 分支，绿色运行、按需安装依赖、配置和日志不提交。
+- 版本更新保留用户数据。未经 Windows 实测的功能明确标记。
