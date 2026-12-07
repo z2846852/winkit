@@ -380,7 +380,8 @@ class App:
         self.trace_btn=ttk.Button(b,text="启动统计",command=self.toggle_trace)
         self.trace_btn.pack(side="left",padx=(0,8))
         self.button(b,"刷新",self.trace_view)
-        self.button(b,"导出 JSON",self.trace_export)
+        self.button(b,"导出汇总",self.trace_export)
+        self.button(b,"导出时间轴",self.trace_export_segments)
         self.trace_mode=tk.StringVar(value="日")
         mode=ttk.Combobox(b,textvariable=self.trace_mode,values=["日","周","月"],state="readonly",width=4)
         mode.pack(side="right"); mode.bind("<<ComboboxSelected>>",lambda e:self.trace_view())
@@ -400,7 +401,7 @@ class App:
         self.trace_chart=tk.Canvas(trend,bg=PANEL,highlightthickness=0,height=230)
         self.trace_chart.pack(fill="both",expand=True)
         self.trace_bars=[]; self.trace_chart.bind("<Configure>",lambda e:self.draw_trace_chart())
-        self.trace_apps=self.trace_table(apps,("app","current","share","prev","diff"),("应用","本期","占比","上期","差值"),(200,90,70,90,100))
+        self.trace_apps=self.trace_table(apps,("app","current","share","prev","diff","rate"),("应用","本期","占比","上期","差值","变化"),(150,85,65,85,90,70))
         self.trace_times=self.trace_table(timeline,("start","end","app","duration"),("开始","结束","应用","时长"),(160,160,180,80))
         self.trace_note=tk.StringVar()
         ttk.Label(p,textvariable=self.trace_note,foreground=MUTED,wraplength=720).pack(anchor="w",pady=5)
@@ -457,18 +458,33 @@ class App:
         cv=self.trace_chart; cv.delete("all")
         bars=self.trace_bars; w=max(1,cv.winfo_width()); h=max(1,cv.winfo_height())
         if not bars or w<80 or h<70: return
-        peak=max(1,max(v for _,v in bars)); plot_h=h-60; dx=(w-34)/len(bars)
-        cv.create_text(12,10,anchor="nw",fill=MUTED,text="最高 "+format_time(peak))
+        peak=max(1,max(max(v,p or 0) for _,v,p in bars)); plot_h=h-70; dx=(w-34)/len(bars)
+        cv.create_text(12,10,anchor="nw",fill=ACCENT,text="■ 本期")
+        cv.create_text(92,10,anchor="nw",fill="#8094b0",text="■ 上期")
+        cv.create_text(w-12,10,anchor="ne",fill=MUTED,text="最高 "+format_time(peak))
         cv.create_line(16,h-28,w-12,h-28,fill=MUTED)
-        for i,(label,value) in enumerate(bars):
-            x=18+i*dx; y=h-29-plot_h*value/peak
-            cv.create_rectangle(x+2,y,x+max(3,dx-2),h-29,fill=ACCENT,outline="")
+        for i,(label,value,previous) in enumerate(bars):
+            x=18+i*dx; base=h-29
+            for j,(v,color) in enumerate(((value,ACCENT),(previous,"#8094b0"))):
+                if v is None or v<=0: continue
+                y=base-plot_h*v/peak; left=x+1+j*(dx/2)
+                cv.create_rectangle(left,y,left+max(1,dx/2-2),base,fill=color,outline="")
             if len(bars)<=10 or i%max(1,math.ceil(len(bars)/10))==0:
                 cv.create_text(x+dx/2,h-15,fill=FG,text=label,font=("Segoe UI",8))
-            if value>0 and len(bars)<=10:
-                cv.create_text(x+dx/2,max(22,y-7),fill=FG,text=format_time(value)[:5],font=("Segoe UI",8))
-        if not any(v for _,v in bars):
+        if not any(v or p for _,v,p in bars):
             cv.create_text(w/2,h/2,fill=MUTED,text="该时段没有记录")
+
+    def trace_hours(self,day):
+        hours=[0.0]*24
+        for s,e,duration in self.db.execute("SELECT start,end,seconds FROM usage_segments WHERE day=?", (day.isoformat(),)):
+            if e<=s: continue
+            while s<e:
+                local=dt.datetime.fromtimestamp(s)
+                # Use epoch progress to remain monotonic through clock changes.
+                stop=min(e,s+(3600-local.minute*60-local.second-local.microsecond/1000000))
+                if stop<=s: break
+                hours[local.hour]+=min(duration,stop-s); duration=max(0,duration-(stop-s)); s=stop
+        return hours
 
     def trace_view(self):
         try: day=dt.date.fromisoformat(self.trace_date.get())
@@ -488,33 +504,38 @@ class App:
         for name in sorted(current.keys()|past.keys(),key=lambda x:(-current.get(x,0),x)):
             v=current.get(name,0); p=past.get(name,0); diff=v-p
             delta=("+" if diff>=0 else "-")+format_time(abs(diff))
-            tree.insert("","end",values=(name,format_time(v),f"{v/total:.1%}" if total else "—",format_time(p) if name in past else "—",delta if past else "—"))
+            tree.insert("","end",values=(name,format_time(v),f"{v/total:.1%}" if total else "—",format_time(p) if name in past else "—",delta if past else "—",f"{diff/p:+.1%}" if p>0 else ("新增记录" if v>0 and past else "—")))
         tree=self.trace_times; tree.delete(*tree.get_children())
         segments=self.db.execute("SELECT start,end,app,seconds FROM usage_segments WHERE day>=? AND day<? ORDER BY start DESC LIMIT 300",bounds).fetchall()
         for s,e,name,duration in segments:
             tree.insert("","end",values=(dt.datetime.fromtimestamp(s).strftime("%m-%d %H:%M:%S"),dt.datetime.fromtimestamp(e).strftime("%m-%d %H:%M:%S"),name,format_time(duration)))
         if mode=="日":
-            hours=[0.0]*24
-            for s,e,duration in self.db.execute("SELECT start,end,seconds FROM usage_segments WHERE day=?", (a.isoformat(),)):
-                if e<=s: continue
-                while s<e:
-                    local=dt.datetime.fromtimestamp(s); boundary=(local.replace(minute=0,second=0,microsecond=0)+dt.timedelta(hours=1)).timestamp()
-                    stop=min(e,boundary)
-                    if stop<=s: break
-                    hours[local.hour]+=min(duration,stop-s); duration=max(0,duration-(stop-s)); s=stop
-            self.trace_bars=[(str(h),v) for h,v in enumerate(hours)]
+            hours=self.trace_hours(a); prior=self.trace_hours(pa)
+            self.trace_bars=[(str(h),v,prior[h]) for h,v in enumerate(hours)]
         else:
             daily=dict(self.db.execute("SELECT day,SUM(seconds) FROM usage WHERE day>=? AND day<? GROUP BY day",bounds))
-            self.trace_bars=[((a+dt.timedelta(days=i)).strftime("%m/%d"),daily.get((a+dt.timedelta(days=i)).isoformat(),0)) for i in range((b-a).days)]
+            prior=dict(self.db.execute("SELECT day,SUM(seconds) FROM usage WHERE day>=? AND day<? GROUP BY day",previous))
+            self.trace_bars=[(str(i+1) if mode=="月" else ("一","二","三","四","五","六","日")[i],daily.get((a+dt.timedelta(days=i)).isoformat(),0) if i<(b-a).days else 0,prior.get((pa+dt.timedelta(days=i)).isoformat(),0) if i<(pb-pa).days else None) for i in range(max((b-a).days,(pb-pa).days))]
         self.draw_trace_chart()
         coverage=self.db.execute("SELECT COALESCE(SUM(seconds),0) FROM usage_segments WHERE day>=? AND day<?",bounds).fetchone()[0]
-        self.trace_note.set(f"时间轴覆盖 {format_time(coverage)} / 总计 {format_time(total)}；最多显示最近300段。旧版仅有日汇总；无记录不等于零使用。"+(" 本期尚未结束，和上期全量对照，并非严格环比。" if partial else ""))
+        self.trace_note.set(f"时间轴覆盖 {format_time(coverage)} / 总计 {format_time(total)}；最多显示最近300段。旧版仅有日汇总；小时图只显示新版记录，无记录不等于零使用。"+(" 本期尚未结束，和上期全量对照，并非严格环比。" if partial else ""))
 
     def trace_export(self):
         path=filedialog.asksaveasfilename(defaultextension=".json",filetypes=[("JSON","*.json")])
         if path:
             rows=self.db.execute("SELECT day,app,seconds FROM usage ORDER BY day,app").fetchall()
             Path(path).write_text(json.dumps([{"date":d,"app":a,"seconds":round(s,1)} for d,a,s in rows],ensure_ascii=False,indent=2),encoding="utf-8")
+
+    def trace_export_segments(self):
+        path=filedialog.asksaveasfilename(defaultextension=".json",filetypes=[("JSON","*.json")])
+        if not path: return
+        try: day=dt.date.fromisoformat(self.trace_date.get())
+        except ValueError:
+            self.status.set("日期格式应为 YYYY-MM-DD"); return
+        a,b=self.period_bounds(day,self.trace_mode.get())
+        rows=self.db.execute("SELECT day,app,start,end,seconds FROM usage_segments WHERE day>=? AND day<? ORDER BY start",(a.isoformat(),b.isoformat()))
+        Path(path).write_text(json.dumps([{"date":d,"app":app,"start":dt.datetime.fromtimestamp(s).astimezone().isoformat(timespec="seconds"),"end":dt.datetime.fromtimestamp(e).astimezone().isoformat(timespec="seconds"),"seconds":round(sec,2)} for d,app,s,e,sec in rows],ensure_ascii=False,indent=2),encoding="utf-8")
+        self.status.set("已导出所选周期时间轴")
 
     def text_tools(self):
         p=self.page("文本整理")
