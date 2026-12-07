@@ -448,7 +448,7 @@ class App:
             w.attributes('-topmost',True); w.attributes('-toolwindow',True)
             w.protocol('WM_DELETE_WINDOW',self.skip)
             f=tk.Frame(w,bg=PANEL,padx=12,pady=8); f.pack(fill='both')
-            self.notice_text=self.label(f,'',11,TEXT,PANEL,'bold'); self.notice_text.pack(side='left',padx=(0,12))
+            self.notice_text=self.label(f,f'{NAMES[q]} · {fmt(max(0,end-now))}',11,TEXT,PANEL,'bold'); self.notice_text.pack(side='left',padx=(0,12))
             self.button(f,'关闭本次',self.skip).pack(side='right')
             w.update_idletasks(); w.geometry('+%d+%d'%(max(0,w.winfo_screenwidth()-w.winfo_reqwidth()-30),60)); w.deiconify(); w.lift()
         self.notice_text.configure(text=f'{NAMES[q]} · {fmt(max(0,end-now))}')
