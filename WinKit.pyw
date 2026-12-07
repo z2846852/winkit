@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WinKit 0.1.0 - Windows desktop toolbox. Python 3.9+."""
+"""WinKit 0.2.0 - Windows desktop toolbox. Python 3.9+."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
@@ -22,7 +22,7 @@ from tkinter import ttk, filedialog, messagebox
 import urllib.request
 import urllib.error
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".winkit"
 DATA.mkdir(exist_ok=True)
@@ -157,7 +157,10 @@ class App:
         self.trace_flush = time.monotonic()
         self.db = sqlite3.connect(DATA/"time.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS usage(day TEXT, app TEXT, seconds REAL, PRIMARY KEY(day,app))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS usage_segments(id INTEGER PRIMARY KEY, day TEXT NOT NULL, app TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL, seconds REAL NOT NULL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS usage_segments_day ON usage_segments(day,start)")
         self.db.commit()
+        self.trace_segment=None
         self.noise_stream = None
         self.noise_queue = queue.Queue(maxsize=2)
         self.noise_generation = 0
@@ -192,13 +195,20 @@ class App:
         self.status = tk.StringVar(value="就绪 · 本地优先 · 后台监控默认关闭")
         ttk.Label(root,textvariable=self.status,foreground=ACCENT,padding=(14,6)).pack(fill="x")
         self.home()
+        self.timeline()
+        self.text_tools()
+        self.file_tools()
+        self.folder_tools()
+        before=set(self.tabs.tabs())
         self.clip()
         self.net()
-        self.timeline()
         self.remote()
         self.git()
         self.english()
         self.noise()
+        self.legacy_tabs=[t for t in self.tabs.tabs() if t not in before]
+        for t in self.legacy_tabs: self.tabs.hide(t)
+        self.tabs.bind("<<NotebookTabChanged>>",lambda e:self.trace_view() if self.tabs.select()==str(self.trace_page) else None)
         self.root.protocol("WM_DELETE_WINDOW",self.close)
         self.root.after(150,self.tick)
     def page(self,title):
@@ -249,8 +259,10 @@ class App:
         self.button(self.bar(p),"检查 Git 更新",self.check_update)
         self.button(self.bar(p),"应用 Git 快进更新",self.apply_update)
         self.button(self.bar(p),"打开本地数据目录",lambda:os.startfile(str(DATA)))
+        self.legacy_visible=tk.BooleanVar(value=False)
+        ttk.Checkbutton(p,text="显示旧工具（保留原功能）",variable=self.legacy_visible,command=self.toggle_legacy).pack(anchor="w",pady=4)
         self.home_out=self.output(p,8)
-        self.put(self.home_out,"已集成 8 项工具\n可选 pip 包：pystray、Pillow、numpy、sounddevice\n更新需要本机 Git、已认证的私有仓库工作副本。\n不会自动安装依赖、上传数据或启动麦克风。")
+        self.put(self.home_out,"主力工具：EyeBreak、TimeTrace；试用：文本整理、文件校验、目录体积。旧工具默认隐藏。\n可选 pip 包：pystray、Pillow、numpy、sounddevice\n更新需要本机 Git、已认证的私有仓库工作副本。\n不会自动安装依赖、上传数据或启动麦克风。")
     def start_eye(self):
         if self.child and self.child.poll() is None:
             return
@@ -343,30 +355,240 @@ class App:
                 if proxy:out.append(host+" HTTPS 代理: "+https_probe("https://"+host,proxy))
             return dt.datetime.now().strftime("%H:%M:%S")+"\n\n"+"\n".join(out)
         self.task("net",work,lambda r:self.put(self.net_out,r))
+    def toggle_legacy(self):
+        for t in self.legacy_tabs:
+            if self.legacy_visible.get(): self.tabs.add(t)
+            else: self.tabs.hide(t)
+        if not self.legacy_visible.get():
+            if self.net_auto: self.toggle_net()
+            if self.remote_auto: self.toggle_remote()
+            self.stop_noise()
+
+    @staticmethod
+    def period_bounds(day,mode):
+        if mode=="日": return day,day+dt.timedelta(days=1)
+        if mode=="周":
+            start=day-dt.timedelta(days=day.weekday())
+            return start,start+dt.timedelta(days=7)
+        start=day.replace(day=1)
+        return start,(start.replace(day=28)+dt.timedelta(days=4)).replace(day=1)
+
     def timeline(self):
-        p=self.page("TimeTrace")
-        self.label(p,"仅统计前台进程文件名；不采集标题、键盘、屏幕。空闲超过180秒不计时。默认关闭。")
+        p=self.trace_page=self.page("TimeTrace")
+        self.label(p,"前台进程使用时长 · 空闲超过180秒不计 · 时间轴从新版开始记录")
         b=self.bar(p)
         self.trace_btn=ttk.Button(b,text="启动统计",command=self.toggle_trace)
         self.trace_btn.pack(side="left",padx=(0,8))
-        self.button(b,"刷新今日",self.trace_view)
+        self.button(b,"刷新",self.trace_view)
         self.button(b,"导出 JSON",self.trace_export)
-        self.trace_out=self.output(p)
+        self.trace_mode=tk.StringVar(value="日")
+        mode=ttk.Combobox(b,textvariable=self.trace_mode,values=["日","周","月"],state="readonly",width=4)
+        mode.pack(side="right"); mode.bind("<<ComboboxSelected>>",lambda e:self.trace_view())
+        b=self.bar(p)
+        self.trace_date=tk.StringVar(value=dt.date.today().isoformat())
+        self.button(b,"‹ 上期",lambda:self.trace_move(-1))
+        ent=ttk.Entry(b,textvariable=self.trace_date,width=13); ent.pack(side="left",padx=(0,8))
+        ent.bind("<Return>",lambda e:self.trace_view())
+        self.button(b,"下期 ›",lambda:self.trace_move(1))
+        self.button(b,"回到今天",self.trace_today)
+        self.trace_summary=tk.StringVar()
+        ttk.Label(p,textvariable=self.trace_summary,font=("Segoe UI",11,"bold"),wraplength=720).pack(anchor="w",pady=5)
+        self.trace_tabs=ttk.Notebook(p); self.trace_tabs.pack(fill="both",expand=True)
+        trend=ttk.Frame(self.trace_tabs); self.trace_tabs.add(trend,text="趋势 / 时段")
+        apps=ttk.Frame(self.trace_tabs); self.trace_tabs.add(apps,text="应用排行 / 占比 / 环比")
+        timeline=ttk.Frame(self.trace_tabs); self.trace_tabs.add(timeline,text="时间轴")
+        self.trace_chart=tk.Canvas(trend,bg=PANEL,highlightthickness=0,height=230)
+        self.trace_chart.pack(fill="both",expand=True)
+        self.trace_bars=[]; self.trace_chart.bind("<Configure>",lambda e:self.draw_trace_chart())
+        self.trace_apps=self.trace_table(apps,("app","current","share","prev","diff"),("应用","本期","占比","上期","差值"),(200,90,70,90,100))
+        self.trace_times=self.trace_table(timeline,("start","end","app","duration"),("开始","结束","应用","时长"),(160,160,180,80))
+        self.trace_note=tk.StringVar()
+        ttk.Label(p,textvariable=self.trace_note,foreground=MUTED,wraplength=720).pack(anchor="w",pady=5)
         self.trace_view()
+
+    def trace_table(self,p,cols,labels,widths):
+        box=ttk.Frame(p); box.pack(fill="both",expand=True)
+        tree=ttk.Treeview(box,columns=cols,show="headings",height=8)
+        scrollbar=ttk.Scrollbar(box,orient="vertical",command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        for key,label,width in zip(cols,labels,widths):
+            tree.heading(key,text=label); tree.column(key,width=width,minwidth=55,stretch=True)
+        tree.pack(side="left",fill="both",expand=True); scrollbar.pack(side="right",fill="y")
+        return tree
+
+    def trace_today(self):
+        self.trace_date.set(dt.date.today().isoformat()); self.trace_view()
+
+    def trace_move(self,step):
+        try: day=dt.date.fromisoformat(self.trace_date.get())
+        except ValueError: day=dt.date.today()
+        a,b=self.period_bounds(day,self.trace_mode.get())
+        target=a-dt.timedelta(days=1) if step<0 else b
+        self.trace_date.set(target.isoformat()); self.trace_view()
+
     def toggle_trace(self):
         self.trace=not self.trace
-        self.trace_last=time.monotonic()
+        self.trace_last=time.monotonic(); self.trace_segment=None
         self.trace_btn.configure(text="停止统计" if self.trace else "启动统计")
         if not self.trace:self.db.commit()
         self.trace_view()
+
+    def trace_record(self,name,delta):
+        if not name:
+            self.trace_segment=None; return
+        end=time.time(); start=end-delta
+        while start<end:
+            day=dt.datetime.fromtimestamp(start).date()
+            midnight=dt.datetime.combine(day+dt.timedelta(days=1),dt.time()).timestamp()
+            stop=min(end,midnight)
+            if stop<=start: self.trace_segment=None; break
+            seconds=stop-start; key=day.isoformat()
+            self.db.execute("INSERT INTO usage VALUES(?,?,?) ON CONFLICT(day,app) DO UPDATE SET seconds=seconds+excluded.seconds",(key,name,seconds))
+            prev=self.trace_segment
+            if prev and prev[1:3]==(key,name) and abs(prev[3]-start)<0.5 and stop>=prev[3]:
+                self.db.execute("UPDATE usage_segments SET end=?,seconds=seconds+? WHERE id=?",(stop,seconds,prev[0]))
+                ident=prev[0]
+            else:
+                ident=self.db.execute("INSERT INTO usage_segments(day,app,start,end,seconds) VALUES(?,?,?,?,?)",(key,name,start,stop,seconds)).lastrowid
+            self.trace_segment=(ident,key,name,stop)
+            start=stop
+
+    def draw_trace_chart(self):
+        cv=self.trace_chart; cv.delete("all")
+        bars=self.trace_bars; w=max(1,cv.winfo_width()); h=max(1,cv.winfo_height())
+        if not bars or w<80 or h<70: return
+        peak=max(1,max(v for _,v in bars)); plot_h=h-60; dx=(w-34)/len(bars)
+        cv.create_text(12,10,anchor="nw",fill=MUTED,text="最高 "+format_time(peak))
+        cv.create_line(16,h-28,w-12,h-28,fill=MUTED)
+        for i,(label,value) in enumerate(bars):
+            x=18+i*dx; y=h-29-plot_h*value/peak
+            cv.create_rectangle(x+2,y,x+max(3,dx-2),h-29,fill=ACCENT,outline="")
+            if len(bars)<=10 or i%max(1,math.ceil(len(bars)/10))==0:
+                cv.create_text(x+dx/2,h-15,fill=FG,text=label,font=("Segoe UI",8))
+            if value>0 and len(bars)<=10:
+                cv.create_text(x+dx/2,max(22,y-7),fill=FG,text=format_time(value)[:5],font=("Segoe UI",8))
+        if not any(v for _,v in bars):
+            cv.create_text(w/2,h/2,fill=MUTED,text="该时段没有记录")
+
     def trace_view(self):
-        rows=self.db.execute("SELECT app,seconds FROM usage WHERE day=? ORDER BY seconds DESC",(dt.date.today().isoformat(),)).fetchall()
-        self.put(self.trace_out,"今日前台应用时长 · 近似值\n\n"+"\n".join(f"{name:32} {format_time(sec)}" for name,sec in rows)+f"\n\n合计 {format_time(sum(x[1] for x in rows))}")
+        try: day=dt.date.fromisoformat(self.trace_date.get())
+        except ValueError:
+            self.trace_summary.set("日期格式应为 YYYY-MM-DD"); return
+        mode=self.trace_mode.get(); a,b=self.period_bounds(day,mode); pa,pb=self.period_bounds(a-dt.timedelta(days=1),mode)
+        bounds=(a.isoformat(),b.isoformat()); previous=(pa.isoformat(),pb.isoformat())
+        sql="SELECT app,SUM(seconds) FROM usage WHERE day>=? AND day<? GROUP BY app"
+        current=dict(self.db.execute(sql,bounds)); past=dict(self.db.execute(sql,previous))
+        total=sum(current.values()); old=sum(past.values()); today=dt.date.today()
+        partial=a<=today<b
+        comparison=("进度对照（未结束）" if partial else "环比") if past else "上期无记录"
+        if past and old>0: comparison+=f" {(total-old)/old:+.1%}"
+        if a>today: comparison="未来周期"
+        self.trace_summary.set(f"{a} ～ {b-dt.timedelta(days=1)}   本期 {format_time(total)}   上期 {format_time(old)}   {comparison}")
+        tree=self.trace_apps; tree.delete(*tree.get_children())
+        for name in sorted(current.keys()|past.keys(),key=lambda x:(-current.get(x,0),x)):
+            v=current.get(name,0); p=past.get(name,0); diff=v-p
+            delta=("+" if diff>=0 else "-")+format_time(abs(diff))
+            tree.insert("","end",values=(name,format_time(v),f"{v/total:.1%}" if total else "—",format_time(p) if name in past else "—",delta if past else "—"))
+        tree=self.trace_times; tree.delete(*tree.get_children())
+        segments=self.db.execute("SELECT start,end,app,seconds FROM usage_segments WHERE day>=? AND day<? ORDER BY start DESC LIMIT 300",bounds).fetchall()
+        for s,e,name,duration in segments:
+            tree.insert("","end",values=(dt.datetime.fromtimestamp(s).strftime("%m-%d %H:%M:%S"),dt.datetime.fromtimestamp(e).strftime("%m-%d %H:%M:%S"),name,format_time(duration)))
+        if mode=="日":
+            hours=[0.0]*24
+            for s,e,duration in self.db.execute("SELECT start,end,seconds FROM usage_segments WHERE day=?", (a.isoformat(),)):
+                if e<=s: continue
+                while s<e:
+                    local=dt.datetime.fromtimestamp(s); boundary=(local.replace(minute=0,second=0,microsecond=0)+dt.timedelta(hours=1)).timestamp()
+                    stop=min(e,boundary)
+                    if stop<=s: break
+                    hours[local.hour]+=min(duration,stop-s); duration=max(0,duration-(stop-s)); s=stop
+            self.trace_bars=[(str(h),v) for h,v in enumerate(hours)]
+        else:
+            daily=dict(self.db.execute("SELECT day,SUM(seconds) FROM usage WHERE day>=? AND day<? GROUP BY day",bounds))
+            self.trace_bars=[((a+dt.timedelta(days=i)).strftime("%m/%d"),daily.get((a+dt.timedelta(days=i)).isoformat(),0)) for i in range((b-a).days)]
+        self.draw_trace_chart()
+        coverage=self.db.execute("SELECT COALESCE(SUM(seconds),0) FROM usage_segments WHERE day>=? AND day<?",bounds).fetchone()[0]
+        self.trace_note.set(f"时间轴覆盖 {format_time(coverage)} / 总计 {format_time(total)}；最多显示最近300段。旧版仅有日汇总；无记录不等于零使用。"+(" 本期尚未结束，和上期全量对照，并非严格环比。" if partial else ""))
+
     def trace_export(self):
         path=filedialog.asksaveasfilename(defaultextension=".json",filetypes=[("JSON","*.json")])
         if path:
             rows=self.db.execute("SELECT day,app,seconds FROM usage ORDER BY day,app").fetchall()
             Path(path).write_text(json.dumps([{"date":d,"app":a,"seconds":round(s,1)} for d,a,s in rows],ensure_ascii=False,indent=2),encoding="utf-8")
+
+    def text_tools(self):
+        p=self.page("文本整理")
+        self.label(p,"手动粘贴文本，去空行、去重、排序和清理空格；不会后台读取剪贴板。")
+        b=self.bar(p); self.text_input=self.output(p,14)
+        self.button(b,"粘贴",self.text_paste)
+        self.button(b,"去空行",lambda:self.text_transform("empty"))
+        self.button(b,"去重复行",lambda:self.text_transform("unique"))
+        self.button(b,"排序",lambda:self.text_transform("sort"))
+        self.button(b,"去首尾空格",lambda:self.text_transform("strip"))
+        self.button(b,"复制",lambda:self.copy(self.text_input.get("1.0","end-1c")))
+
+    def text_paste(self):
+        try: self.put(self.text_input,self.root.clipboard_get())
+        except tk.TclError: self.status.set("剪贴板没有文本")
+
+    def text_transform(self,kind):
+        lines=self.text_input.get("1.0","end-1c").splitlines()
+        if kind=="empty": lines=[s for s in lines if s.strip()]
+        elif kind=="unique": lines=list(dict.fromkeys(lines))
+        elif kind=="sort": lines=sorted(lines,key=str.casefold)
+        elif kind=="strip": lines=[s.strip() for s in lines]
+        self.put(self.text_input,"\n".join(lines))
+
+    def file_tools(self):
+        p=self.page("文件校验")
+        self.label(p,"计算 SHA-256，比较两个文件内容是否完全相同（只读，不修改文件）。")
+        self.button(self.bar(p),"选择文件计算",lambda:self.hash_files(False))
+        self.button(self.bar(p),"选择两个文件比较",lambda:self.hash_files(True))
+        self.hash_out=self.output(p)
+
+    def hash_files(self,compare):
+        paths=filedialog.askopenfilenames() if compare else (filedialog.askopenfilename(),)
+        if not paths or not paths[0]: return
+        if compare and len(paths)!=2:
+            self.status.set("请选择两个文件"); return
+        def work():
+            import hashlib
+            results=[]
+            for p in paths:
+                h=hashlib.sha256()
+                with open(p,"rb") as f:
+                    for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
+                results.append(h.hexdigest())
+            return "\n\n".join(f"{p}\n{h}" for p,h in zip(paths,results))+("\n\n"+("内容相同" if results[0]==results[1] else "内容不同") if compare else "")
+        self.task("hash",work,lambda result:self.put(self.hash_out,result))
+
+    def folder_tools(self):
+        p=self.page("目录体积")
+        self.label(p,"扫描选定目录下各一级文件夹和文件的逻辑大小，按体积排序；只读，跳过重解析点。")
+        self.button(self.bar(p),"选择目录并扫描",self.folder_scan)
+        self.folder_out=self.output(p)
+
+    def folder_scan(self):
+        path=filedialog.askdirectory()
+        if not path: return
+        def work():
+            import stat
+            errors=0
+            def size(p):
+                nonlocal errors
+                try:
+                    st=os.stat(p,follow_symlinks=False)
+                    if getattr(st,"st_file_attributes",0)&0x400 or stat.S_ISLNK(st.st_mode): return 0
+                    if stat.S_ISDIR(st.st_mode):
+                        with os.scandir(p) as entries: return sum(size(e.path) for e in entries)
+                    return st.st_size
+                except OSError:
+                    errors+=1; return 0
+            with os.scandir(path) as entries: rows=[(size(e.path),e.name) for e in entries]
+            rows.sort(reverse=True)
+            return f"{path}\n合计 {sum(v for v,n in rows)/1048576:,.2f} MiB · 无法读取 {errors} 项\n\n"+"\n".join(f"{v/1048576:12,.2f} MiB  {n}" for v,n in rows)
+        self.task("folder",work,lambda result:self.put(self.folder_out,result))
+
     def remote(self):
         p=self.page("DevMonitor")
         self.label(p,"复用 Windows OpenSSH 和 SSH config。需要已配置免交互认证；只读取远程状态。")
@@ -525,10 +747,10 @@ class App:
                 delta=now-self.trace_last
                 self.trace_last=now
                 name=foreground() if delta<5 else None
-                if name:
-                    self.db.execute("INSERT INTO usage VALUES(?,?,?) ON CONFLICT(day,app) DO UPDATE SET seconds=seconds+excluded.seconds",(dt.date.today().isoformat(),name,delta))
+                self.trace_record(name,delta)
                 if now-self.trace_flush>=15:
-                    self.db.commit();self.trace_flush=now;self.trace_view()
+                    self.db.commit();self.trace_flush=now
+                    if self.tabs.select()==str(self.trace_page): self.trace_view()
             if self.net_auto and now>=self.net_due:
                 self.net_due=now+60;self.net_check()
             if self.remote_auto and now>=self.remote_due:
