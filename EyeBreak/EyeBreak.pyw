@@ -307,8 +307,8 @@ class App:
     def __init__(self,root):
         self.root=root; self.cfg=load_config(); self.overlay=Overlay(root)
         self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0
-        self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False
-        root.title('EyeBreak  ·  2.1'); root.configure(bg=BG); root.resizable(False,False); root.protocol('WM_DELETE_WINDOW',self.hide_settings)
+        self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.notice_text=None
+        root.title('EyeBreak  ·  2.2'); root.configure(bg=BG); root.resizable(False,False); root.protocol('WM_DELETE_WINDOW',self.hide_settings)
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
         self.open_settings(); self.tick(); self.poll_tray()
@@ -319,7 +319,7 @@ class App:
     def build(self):
         outer=tk.Frame(self.root,bg=BG,padx=18,pady=15); outer.pack(fill='both',expand=True)
         head=tk.Frame(outer,bg=BG); head.pack(fill='x')
-        self.label(head,'EyeBreak',19,weight='bold').pack(side='left'); self.label(head,'2.1',10,MUTED).pack(side='left',padx=8)
+        self.label(head,'EyeBreak',19,weight='bold').pack(side='left'); self.label(head,'2.2',10,MUTED).pack(side='left',padx=8)
         self.button(head,'隐藏',self.hide_settings).pack(side='right')
         self.label(outer,'静音护眼  /  独立计时',10,MUTED).pack(anchor='w',pady=(0,12))
         self.body=tk.Frame(outer,bg=BG); self.body.pack(fill='x')
@@ -433,7 +433,25 @@ class App:
         q=q or self.preview_kind.get(); self.preview_kind.set(q); self.overlay_failed=False; self.error=''
         self.preview=(q,time.monotonic()+max(10,min(30,self.cfg[q+'_sec'])))
     def stop_preview(self): self.preview=None
-    def skip(self): self.preview=None; self.active=None; self.overlay.hide()
+    def skip(self):
+        self.preview=None; self.active=None; self.overlay.hide(); self.hide_notice()
+    def hide_notice(self):
+        if self.notice is not None:
+            self.notice.destroy(); self.notice=None; self.notice_text=None
+    def show_notice(self,selected,now):
+        if not selected:
+            self.hide_notice(); return
+        q,end=selected
+        if self.notice is None:
+            w=tk.Toplevel(self.root); self.notice=w
+            w.withdraw(); w.title('EyeBreak 提醒'); w.configure(bg=PANEL); w.resizable(False,False)
+            w.attributes('-topmost',True); w.attributes('-toolwindow',True)
+            w.protocol('WM_DELETE_WINDOW',self.skip)
+            f=tk.Frame(w,bg=PANEL,padx=12,pady=8); f.pack(fill='both')
+            self.notice_text=self.label(f,'',11,TEXT,PANEL,'bold'); self.notice_text.pack(side='left',padx=(0,12))
+            self.button(f,'关闭本次',self.skip).pack(side='right')
+            w.update_idletasks(); w.geometry('+%d+%d'%(max(0,w.winfo_screenwidth()-w.winfo_reqwidth()-30),60)); w.deiconify(); w.lift()
+        self.notice_text.configure(text=f'{NAMES[q]} · {fmt(max(0,end-now))}')
     def reset_timer(self,q):
         self.elapsed[q]=0
         if self.active and self.active[0]==q: self.active=None
@@ -443,9 +461,10 @@ class App:
         self.skip(); self.last=time.monotonic()
     def toggle_pause(self):
         self.paused=not self.paused; self.skip(); self.last=time.monotonic(); self.pause_btn.configure(text='继续' if self.paused else '暂停')
-    def quit(self): self.save(); self.overlay.hide(); self.tray.close(); self.root.destroy()
+    def quit(self): self.save(); self.overlay.hide(); self.hide_notice(); self.tray.close(); self.root.destroy()
     def render(self,now):
         selected=self.active or self.preview
+        self.show_notice(selected,now)
         if selected and not self.overlay_failed:
             try: self.overlay.show(self.cfg,selected[0],max(0,selected[1]-now))
             except Exception:
@@ -498,7 +517,7 @@ if __name__=='__main__':
     fault_log=None
     try:
         fault_log=(BASE/'EyeBreak-crash.log').open('a',encoding='utf-8')
-        fault_log.write('\nEyeBreak 2.1 '+time.strftime('%Y-%m-%d %H:%M:%S')+'\n'); fault_log.flush()
+        fault_log.write('\nEyeBreak 2.2 '+time.strftime('%Y-%m-%d %H:%M:%S')+'\n'); fault_log.flush()
         faulthandler.enable(file=fault_log,all_threads=True)
     except (OSError,RuntimeError): pass
     try:
