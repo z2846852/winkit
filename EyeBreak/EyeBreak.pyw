@@ -7,7 +7,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, colorchooser, messagebox
 
-APP = 'EyeBreak'
+APP = 'WinKit'
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'EyeBreak.json'
 DEFAULT = dict(opacity=65, width=32, coverage=100, inset=0, softness=88, breath_sec=5, breath_depth=65,
@@ -284,7 +284,7 @@ class Tray:
         if not menu: return
         try:
             append=bind(u,'AppendMenuW',W.BOOL,W.HMENU,W.UINT,C.c_size_t,W.LPCWSTR)
-            for n,label in [(1,'设置 / Settings'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(4,'退出 / Exit')]: append(menu,0,n,label)
+            for n,label in [(1,'打开 WinKit'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(4,'退出 / Exit')]: append(menu,0,n,label)
             p=W.POINT(); bind(u,'GetCursorPos',W.BOOL,C.POINTER(W.POINT))(C.byref(p))
             bind(u,'SetForegroundWindow',W.BOOL,W.HWND)(self.hwnd)
             cmd=bind(u,'TrackPopupMenu',W.UINT,W.HMENU,W.UINT,C.c_int,C.c_int,C.c_int,W.HWND,C.c_void_p)(menu,0x0100|2,p.x,p.y,0,self.hwnd,None)
@@ -304,24 +304,22 @@ def fmt(sec):
     sec=max(0,math.ceil(sec)); m,s=divmod(sec,60); return f'{m:02d}:{s:02d}'
 
 class App:
-    def __init__(self,root):
-        self.root=root; self.cfg=load_config(); self.overlay=Overlay(root)
+    def __init__(self,root,parent,on_quit):
+        self.root=root; self.parent=parent; self.on_quit=on_quit; self.cfg=load_config(); self.overlay=Overlay(root)
         self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0
         self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.notice_text=None
-        root.title('EyeBreak  ·  2.2'); root.configure(bg=BG); root.resizable(False,False); root.protocol('WM_DELETE_WINDOW',self.hide_settings)
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
-        self.open_settings(); self.tick(); self.poll_tray()
+        self.tick(); self.poll_tray()
     def label(self,parent,text='',size=10,fg=TEXT,bg=BG,weight='normal',**kw):
         return tk.Label(parent,text=text,font=('Microsoft YaHei UI',size,weight),fg=fg,bg=bg,**kw)
     def button(self,parent,text,cmd,bg='#293345',fg=TEXT):
         return tk.Button(parent,text=text,command=cmd,font=('Microsoft YaHei UI',9),fg=fg,bg=bg,activebackground='#3b485c',activeforeground=TEXT,relief='flat',bd=0,padx=10,pady=6,cursor='hand2',highlightthickness=0)
     def build(self):
-        outer=tk.Frame(self.root,bg=BG,padx=18,pady=15); outer.pack(fill='both',expand=True)
+        outer=tk.Frame(self.parent,bg=BG,padx=12,pady=10); outer.pack(fill='both',expand=True)
         head=tk.Frame(outer,bg=BG); head.pack(fill='x')
         self.label(head,'EyeBreak',19,weight='bold').pack(side='left'); self.label(head,'2.2',10,MUTED).pack(side='left',padx=8)
-        self.button(head,'隐藏',self.hide_settings).pack(side='right')
-        self.label(outer,'静音护眼  /  独立计时',10,MUTED).pack(anchor='w',pady=(0,12))
+        self.label(outer,'静音护眼 · 提醒可立即关闭',10,MUTED).pack(anchor='w',pady=(0,12))
         self.body=tk.Frame(outer,bg=BG); self.body.pack(fill='x')
         self.dashboard=tk.Frame(self.body,bg=BG); self.dashboard.pack(fill='x')
         for q,desc in zip(KINDS,('远望 6 米以外','完整眨眼 · 轻闭双眼','离开屏幕 · 活动身体')):
@@ -371,7 +369,7 @@ class App:
         tk.Checkbutton(options,text='所有显示器',variable=v,command=lambda:self.change('all_monitors',v.get()),bg=BG,fg=TEXT,activebackground=BG,activeforeground=TEXT,selectcolor=PANEL,bd=0).pack(side='left')
         self.label(options,'空闲重置 / 秒',9,MUTED).pack(side='left',padx=(8,3)); v=tk.StringVar(value=str(self.cfg['idle_sec'])); self.vars['idle_sec']=v
         tk.Spinbox(options,from_=0,to=3600,increment=30,width=5,textvariable=v,bg=PANEL,fg=TEXT,insertbackground=TEXT,relief='flat',buttonbackground='#45546b').pack(side='left'); v.trace_add('write',lambda *_:self.number('idle_sec',self.vars['idle_sec'],0,3600))
-        bottom=tk.Frame(self.settings,bg=BG); bottom.pack(fill='x',pady=(8,0)); self.button(bottom,'恢复默认',self.reset_defaults).pack(side='left'); self.button(bottom,'退出程序',self.quit).pack(side='right'); self.label(bottom,'自动保存 · 0 = 不重置',9,MUTED).pack(side='right',padx=6)
+        bottom=tk.Frame(self.settings,bg=BG); bottom.pack(fill='x',pady=(8,0)); self.button(bottom,'恢复默认',self.reset_defaults).pack(side='left'); self.label(bottom,'自动保存 · 0 = 不重置',9,MUTED).pack(side='right',padx=6)
     def show_settings(self): self.dashboard.pack_forget(); self.settings.pack(fill='x')
     def show_dashboard(self): self.stop_preview(); self.settings.pack_forget(); self.dashboard.pack(fill='x')
     def number(self,key,var,lo,hi):
@@ -422,7 +420,6 @@ class App:
             elif cmd=='skip': self.skip()
         self.root.after(80,self.poll_tray)
     def open_settings(self):
-        self.show_dashboard()
         self.root.deiconify()
         self.root.lift()
     def hide_settings(self):
@@ -434,6 +431,10 @@ class App:
         self.preview=(q,time.monotonic()+max(10,min(30,self.cfg[q+'_sec'])))
     def stop_preview(self): self.preview=None
     def skip(self):
+        # Dismiss the entire current reminder, including actions already due.
+        if self.active:
+            for q in KINDS:
+                if self.elapsed[q]>=self.cfg[q+'_min']*60: self.elapsed[q]=0
         self.preview=None; self.active=None; self.overlay.hide(); self.hide_notice()
     def hide_notice(self):
         if self.notice is not None:
@@ -447,10 +448,11 @@ class App:
             w.withdraw(); w.title('EyeBreak 提醒'); w.configure(bg=PANEL); w.resizable(False,False)
             w.attributes('-topmost',True); w.attributes('-toolwindow',True)
             w.protocol('WM_DELETE_WINDOW',self.skip)
+            w.bind('<Escape>',lambda _event:self.skip())
             f=tk.Frame(w,bg=PANEL,padx=12,pady=8); f.pack(fill='both')
             self.notice_text=self.label(f,f'{NAMES[q]} · {fmt(max(0,end-now))}',11,TEXT,PANEL,'bold'); self.notice_text.pack(side='left',padx=(0,12))
             self.button(f,'关闭本次',self.skip).pack(side='right')
-            w.update_idletasks(); w.geometry('+%d+%d'%(max(0,w.winfo_screenwidth()-w.winfo_reqwidth()-30),60)); w.deiconify(); w.lift()
+            w.update_idletasks(); w.geometry('+%d+%d'%(max(0,(w.winfo_screenwidth()-w.winfo_reqwidth())//2),max(30,w.winfo_screenheight()//5))); w.deiconify(); w.lift()
         self.notice_text.configure(text=f'{NAMES[q]} · {fmt(max(0,end-now))}')
     def reset_timer(self,q):
         self.elapsed[q]=0
@@ -461,7 +463,8 @@ class App:
         self.skip(); self.last=time.monotonic()
     def toggle_pause(self):
         self.paused=not self.paused; self.skip(); self.last=time.monotonic(); self.pause_btn.configure(text='继续' if self.paused else '暂停')
-    def quit(self): self.save(); self.overlay.hide(); self.hide_notice(); self.tray.close(); self.root.destroy()
+    def quit(self): self.on_quit()
+    def shutdown(self): self.save(); self.overlay.hide(); self.hide_notice(); self.tray.close()
     def render(self,now):
         selected=self.active or self.preview
         self.show_notice(selected,now)
@@ -513,24 +516,6 @@ class App:
         self.root.after(40 if (self.active or self.preview) and not self.overlay_failed else 200,self.tick)
 
 if __name__=='__main__':
-    # Keep file open for the entire process, including native fault reporting.
-    fault_log=None
-    try:
-        fault_log=(BASE/'EyeBreak-crash.log').open('a',encoding='utf-8')
-        fault_log.write('\nEyeBreak 2.2 '+time.strftime('%Y-%m-%d %H:%M:%S')+'\n'); fault_log.flush()
-        faulthandler.enable(file=fault_log,all_threads=True)
-    except (OSError,RuntimeError): pass
-    try:
-        root=tk.Tk()
-        def tk_error(typ,value,tb):
-            try:
-                with (BASE/'EyeBreak-error.log').open('a',encoding='utf-8') as f: traceback.print_exception(typ,value,tb,file=f)
-            except OSError: pass
-        root.report_callback_exception=tk_error
-        App(root); root.mainloop()
-    except Exception:
-        error=traceback.format_exc()
-        try: (BASE/'EyeBreak-error.log').write_text(error,encoding='utf-8')
-        except OSError: pass
-        try: messagebox.showerror(APP,'启动失败：\n'+error)
-        except Exception: pass
+    # Legacy double-click entry opens the same application, never a second UI.
+    import runpy
+    runpy.run_path(str(BASE.parent / 'WinKit.pyw'), run_name='__main__')

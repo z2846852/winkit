@@ -16,6 +16,7 @@ class TimeTraceTests(unittest.TestCase):
         self.app.db.execute("CREATE TABLE usage(day TEXT, app TEXT, seconds REAL, PRIMARY KEY(day,app))")
         self.app.db.execute("CREATE TABLE usage_segments(id INTEGER PRIMARY KEY, day TEXT, app TEXT, start REAL, end REAL, seconds REAL)")
         self.app.trace_segment = None
+        self.app.trace_previous = None
 
     def tearDown(self):
         self.app.db.close()
@@ -54,6 +55,19 @@ class TimeTraceTests(unittest.TestCase):
         self.sample(dt.datetime(2026,12,7,10,0,2), "editor.exe")
         self.assertEqual(self.app.db.execute("SELECT seconds FROM usage").fetchone()[0], 62)
         self.assertEqual(sum(self.app.trace_hours(dt.date(2026,12,7))), 2)
+
+    def test_previous_sample_attribution_and_gaps(self):
+        t=dt.datetime(2026,12,7,10,0,0).timestamp()
+        self.app.trace_sample("editor.exe",10,t)
+        self.app.trace_sample("browser.exe",11,t+1)
+        self.app.trace_sample("browser.exe",12,t+2)
+        self.app.trace_sample(None,13,t+3)
+        self.app.trace_sample("browser.exe",14,t+4)
+        self.app.trace_sample("browser.exe",30,t+20)
+        self.app.trace_sample("browser.exe",31,t+200)
+        self.app.trace_sample("browser.exe",32,t+201)
+        rows=dict(self.app.db.execute("SELECT app,seconds FROM usage"))
+        self.assertEqual(rows,{"editor.exe":1.0,"browser.exe":2.0})
 
     def test_sources_compile(self):
         for name in ("WinKit.pyw", "EyeBreak/EyeBreak.pyw"):
