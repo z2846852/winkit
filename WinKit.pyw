@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WinKit 0.3.1 - EyeBreak + TimeTrace, one Windows dashboard."""
+"""WinKit 0.3.2 - EyeBreak + TimeTrace, one Windows dashboard."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import traceback
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".winkit"
 WIN = os.name == "nt"
@@ -98,15 +98,23 @@ class App:
         ttk.Label(header,text="  "+VERSION,foreground=MUTED).pack(side="left")
         self.button(header,"退出",self.close).pack(side="right")
         self.button(header,"隐藏到托盘",self.hide).pack(side="right",padx=8)
-        body=ttk.Frame(root,padding=(8,0,8,8)); body.pack(fill="both",expand=True)
-        body.columnconfigure(0,minsize=465)
-        body.columnconfigure(1,weight=1,minsize=460)
-        body.rowconfigure(0,weight=1)
-        eye_panel=tk.Frame(body,bg=BG); eye_panel.grid(row=0,column=0,sticky="nsew")
-        time_panel=ttk.Frame(body,padding=(12,4)); time_panel.grid(row=0,column=1,sticky="nsew")
-        self.timeline(time_panel)
+        self.body=ttk.Frame(root,padding=(8,0,8,8)); self.body.pack(fill="both",expand=True)
+        self.body.rowconfigure(0,weight=1)
+        self.panel_visible={"eye":True,"time":True}
+        self.panel_geometry=None
+        self.panel_buttons={}
+        panelbar=ttk.Frame(header); panelbar.pack(side="right",padx=(4,10))
+        for name,label in (("eye","Eye"),("time","Time")):
+            btn=self.button(panelbar,"收起 "+label,lambda name=name:self.toggle_panel(name))
+            btn.pack(side="left",padx=2)
+            self.panel_buttons[name]=btn
+        self.panels={"eye":tk.Frame(self.body,bg=BG),"time":ttk.Frame(self.body,padding=(12,4))}
+        self.panels["eye"].grid(row=0,column=0,sticky="nsew")
+        self.panels["time"].grid(row=0,column=1,sticky="nsew")
+        self.timeline(self.panels["time"])
         self.eye_module=eye_module
-        self.eye=eye_module.App(root,eye_panel,self.close)
+        self.eye=eye_module.App(root,self.panels["eye"],self.close)
+        self.layout_panels()
         root.protocol("WM_DELETE_WINDOW",self.hide)
         root.after(1000,self.tick)
 
@@ -115,6 +123,34 @@ class App:
 
     def hide(self):
         self.eye.hide_settings()
+
+    def toggle_panel(self,name):
+        previously_any=any(self.panel_visible.values())
+        self.panel_visible[name]=not self.panel_visible[name]
+        if previously_any and not any(self.panel_visible.values()):
+            self.panel_geometry=self.root.geometry()
+        self.layout_panels()
+        if not previously_any and any(self.panel_visible.values()) and self.panel_geometry:
+            self.root.geometry(self.panel_geometry)
+            self.panel_geometry=None
+        if name=="time" and self.panel_visible[name]:
+            self.trace_view()
+
+    def layout_panels(self):
+        eye=self.panel_visible["eye"]; trace=self.panel_visible["time"]
+        for i,(name,label,shown) in enumerate((("eye","Eye",eye),("time","Time",trace))):
+            pane=self.panels[name]
+            if shown: pane.grid()
+            else: pane.grid_remove()
+            self.panel_buttons[name].configure(text=("收起 " if shown else "展开 ")+label)
+            self.body.columnconfigure(i,minsize=(465 if name=="eye" else 460) if shown else 0,
+                                      weight=int(shown and (name=="time" or not trace)))
+        if eye and trace: self.root.minsize(960,620)
+        elif eye or trace: self.root.minsize(600,620)
+        else:
+            self.root.minsize(600,70)
+            self.root.update_idletasks()
+            self.root.geometry(f"{max(600,self.root.winfo_width())}x70")
 
     @staticmethod
     def period_bounds(day,mode):
@@ -424,7 +460,7 @@ class App:
                 if now-self.trace_flush>=5:
                     self.db.commit(); self.trace_flush=now
                 if now-self.trace_refresh>=10:
-                    if self.root.state() not in ("withdrawn","iconic"): self.trace_view()
+                    if self.panel_visible["time"] and self.root.state() not in ("withdrawn","iconic"): self.trace_view()
                     self.trace_refresh=now
         except Exception:
             self.trace_previous=None; self.trace_segment=None

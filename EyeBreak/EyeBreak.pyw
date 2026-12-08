@@ -40,6 +40,20 @@ set_pos = bind(u,'SetWindowPos',W.BOOL,W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c
 show_window = bind(u,'ShowWindow',W.BOOL,W.HWND,C.c_int)
 get_foreground = bind(u,'GetForegroundWindow',W.HWND)
 monitor_from_window = bind(u,'MonitorFromWindow',W.HMONITOR,W.HWND,W.DWORD)
+class MONITORINFO(C.Structure):
+    _fields_=[('cbSize',W.DWORD),('rcMonitor',W.RECT),('rcWork',W.RECT),('dwFlags',W.DWORD)]
+get_monitor_info=bind(u,'GetMonitorInfoW',W.BOOL,W.HMONITOR,C.POINTER(MONITORINFO))
+def reminder_workarea():
+    info=MONITORINFO(); info.cbSize=C.sizeof(info)
+    monitor=monitor_from_window(get_foreground(),2)
+    if monitor and get_monitor_info(monitor,C.byref(info)):
+        r=info.rcWork
+        return r.left,r.top,r.right,r.bottom
+    rect=W.RECT()
+    spi=bind(u,'SystemParametersInfoW',W.BOOL,W.UINT,W.UINT,C.c_void_p,W.UINT)
+    if spi(0x0030,0,C.byref(rect),0):
+        return rect.left,rect.top,rect.right,rect.bottom
+    return None
 class LASTINPUTINFO(C.Structure):
     _fields_ = [('cbSize',W.UINT),('dwTime',W.DWORD)]
 get_last_input = bind(u,'GetLastInputInfo',W.BOOL,C.POINTER(LASTINPUTINFO))
@@ -442,18 +456,44 @@ class App:
     def show_notice(self,selected,now):
         if not selected:
             self.hide_notice(); return
-        q,end=selected
+        _q,end=selected
+        value=fmt(max(0,end-now))
         if self.notice is None:
+            area=reminder_workarea()
             w=tk.Toplevel(self.root); self.notice=w
-            w.withdraw(); w.title('EyeBreak 提醒'); w.configure(bg=PANEL); w.resizable(False,False)
-            w.attributes('-topmost',True); w.attributes('-toolwindow',True)
-            w.protocol('WM_DELETE_WINDOW',self.skip)
+            w.withdraw(); w.overrideredirect(True); w.configure(bg=PANEL)
+            w.attributes('-toolwindow',True)
+            w.attributes('-topmost',True)
+            # Only the timer is visible. The whole tiny chip dismisses the break.
+            self.notice_text=tk.Label(w,text=value,bg=PANEL,fg=MUTED,
+                font=('Consolas',10),padx=9,pady=4,bd=0,highlightthickness=0,
+                cursor='hand2',takefocus=False)
+            self.notice_text.pack(fill='both')
+            for widget in (w,self.notice_text):
+                widget.bind('<Button-1>',lambda _event:self.skip())
             w.bind('<Escape>',lambda _event:self.skip())
-            f=tk.Frame(w,bg=PANEL,padx=12,pady=8); f.pack(fill='both')
-            self.notice_text=self.label(f,f'{NAMES[q]} · {fmt(max(0,end-now))}',11,TEXT,PANEL,'bold'); self.notice_text.pack(side='left',padx=(0,12))
-            self.button(f,'关闭本次',self.skip).pack(side='right')
-            w.update_idletasks(); w.geometry('+%d+%d'%(max(0,(w.winfo_screenwidth()-w.winfo_reqwidth())//2),max(30,w.winfo_screenheight()//5))); w.deiconify(); w.lift()
-        self.notice_text.configure(text=f'{NAMES[q]} · {fmt(max(0,end-now))}')
+            w.update_idletasks()
+            width=w.winfo_reqwidth(); height=w.winfo_reqheight()
+            if area is None: area=(0,0,w.winfo_screenwidth(),w.winfo_screenheight())
+            left,top,right,bottom=area
+            x=max(left,right-width-12); y=max(top,bottom-height-12)
+            # Use absolute native coordinates, including monitors left of the primary.
+            # Tk negative geometry offsets otherwise mean distance from the right edge.
+            w.geometry(f'{width}x{height}+0+0')
+            w.update_idletasks()
+            hwnd=get_ancestor(w.winfo_id(),2) or w.winfo_id()
+            style=get_long(hwnd,-20)
+            set_long(hwnd,-20,(style|0x08000000|0x80)&~0x40000)
+            set_pos(hwnd,C.c_void_p(-1),x,y,width,height,0x0010|0x0020)
+            # Map Tk's window, but let Win32 position/show it without activation.
+            w.deiconify()
+            w.update_idletasks()
+            hwnd=get_ancestor(w.winfo_id(),2) or w.winfo_id()
+            style=get_long(hwnd,-20)
+            set_long(hwnd,-20,(style|0x08000000|0x80)&~0x40000)
+            set_pos(hwnd,C.c_void_p(-1),x,y,width,height,0x0010|0x0020|0x0040)
+        if self.notice_text.cget('text')!=value:
+            self.notice_text.configure(text=value)
     def reset_timer(self,q):
         self.elapsed[q]=0
         if self.active and self.active[0]==q: self.active=None
