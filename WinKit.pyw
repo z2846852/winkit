@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""WinKit 0.3.0 - EyeBreak + TimeTrace, one Windows dashboard."""
+"""WinKit 0.3.1 - EyeBreak + TimeTrace, one Windows dashboard."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
 import importlib.machinery
 import importlib.util
 import math
+import hashlib
+import colorsys
 import os
 from pathlib import Path
 import sqlite3
@@ -14,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import traceback
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".winkit"
 WIN = os.name == "nt"
@@ -70,6 +72,7 @@ class App:
         self.trace = True
         self.trace_segment = None
         self.trace_previous = None
+        self.trace_selected_app = None
         self.trace_flush = self.trace_refresh = time.monotonic()
         DATA.mkdir(exist_ok=True)
         self.db = sqlite3.connect(DATA/"time.sqlite")
@@ -140,11 +143,17 @@ class App:
         self.button(dates,"今天",self.trace_today).pack(side="left",padx=6)
         self.trace_summary=tk.StringVar()
         ttk.Label(p,textvariable=self.trace_summary,font=("Microsoft YaHei UI",13,"bold"),wraplength=470).pack(anchor="w",pady=4)
-        self.trace_chart=tk.Canvas(p,bg=PANEL,highlightthickness=0,height=125)
+        filters=ttk.Frame(p); filters.pack(fill="x")
+        self.trace_filter_label=tk.StringVar(value="全部应用")
+        ttk.Label(filters,textvariable=self.trace_filter_label,foreground=ACCENT).pack(side="left")
+        self.button(filters,"全部应用",self.trace_clear_filter).pack(side="right")
+        self.trace_chart=tk.Canvas(p,bg=PANEL,highlightthickness=0,height=150)
         self.trace_chart.pack(fill="x",pady=(0,5))
-        self.trace_bars=[]; self.trace_chart.bind("<Configure>",lambda _:self.draw_trace_chart())
-        ttk.Label(p,text="应用排行",font=("Microsoft YaHei UI",10,"bold")).pack(anchor="w",pady=(2,2))
+        self.trace_bars=[]; self.trace_strip=[]; self.trace_chart.bind("<Configure>",lambda _:self.draw_trace_chart())
+        ttk.Label(p,text="应用排行 · 点击查看趋势",font=("Microsoft YaHei UI",10,"bold")).pack(anchor="w",pady=(2,2))
         self.trace_apps=self.trace_table(p,("app","current","share","prev"),("应用","时长","占比","上期"),(175,95,70,90),6)
+        self.trace_apps.configure(selectmode="browse")
+        self.trace_apps.bind("<<TreeviewSelect>>",self.trace_select_app)
         ttk.Label(p,text="使用时间轴 · 最近 300 段",font=("Microsoft YaHei UI",10,"bold")).pack(anchor="w",pady=(7,2))
         self.trace_times=self.trace_table(p,("start","end","app","duration"),("开始","结束","应用","时长"),(115,115,135,75),5)
         self.trace_note=tk.StringVar()
@@ -160,6 +169,20 @@ class App:
             tree.heading(key,text=label); tree.column(key,width=width,minwidth=55,stretch=True)
         tree.pack(side="left",fill="both",expand=True); scrollbar.pack(side="right",fill="y")
         return tree
+
+    def trace_select_app(self,_event=None):
+        selected=self.trace_apps.selection()
+        if not selected: return
+        values=self.trace_apps.item(selected[0],"values")
+        if values and values[0]!=self.trace_selected_app:
+            self.trace_selected_app=values[0]
+            self.trace_view()
+
+    def trace_clear_filter(self):
+        self.trace_selected_app=None
+        selected=self.trace_apps.selection()
+        if selected: self.trace_apps.selection_remove(*selected)
+        self.trace_view()
 
     def trace_today(self):
         self.trace_date.set(dt.date.today().isoformat()); self.trace_view()
@@ -211,37 +234,105 @@ class App:
             self.trace_segment=(ident,key,name,stop)
             start=stop
 
+    @staticmethod
+    def app_color(app):
+        # Stable across restarts, date ranges, and list reordering.
+        hue=int.from_bytes(hashlib.sha256(app.casefold().encode("utf-8")).digest()[:4],"big")/2**32
+        rgb=colorsys.hsv_to_rgb(hue,0.55,0.93)
+        return "#"+"".join(f"{round(x*255):02x}" for x in rgb)
+
     def draw_trace_chart(self):
         cv=self.trace_chart; cv.delete("all")
-        bars=self.trace_bars; w=max(1,cv.winfo_width()); h=max(1,cv.winfo_height())
-        if not bars or w<80 or h<70: return
-        peak=max(1,max(max(v,p or 0) for _,v,p in bars)); plot_h=max(1,h-58); dx=(w-34)/len(bars)
-        cv.create_text(12,10,anchor="nw",fill=ACCENT,text="■ 本期")
-        cv.create_text(92,10,anchor="nw",fill="#8094b0",text="■ 上期全量")
-        cv.create_text(w-12,10,anchor="ne",fill=MUTED,text="最高 "+format_time(peak))
-        cv.create_line(16,h-28,w-12,h-28,fill=MUTED)
-        for i,(label,value,previous) in enumerate(bars):
-            x=18+i*dx; base=h-29
-            for j,(v,color) in enumerate(((value,ACCENT),(previous,"#8094b0"))):
-                if v is None or v<=0: continue
-                y=base-plot_h*v/peak; left=x+1+j*(dx/2)
-                cv.create_rectangle(left,y,left+max(1,dx/2-2),base,fill=color,outline="")
+        bars=self.trace_bars; w=cv.winfo_width(); h=cv.winfo_height()
+        if not bars or w<100 or h<95: return
+        left=30; right=w-12; span=right-left
+        day_mode=self.trace_mode.get()=="日"
+        top=55 if day_mode else 30; bottom=h-22
+        plot_h=max(1,bottom-top)
+        maximum=max(1,max(max(sum(parts.values()),prior or 0) for _,parts,prior in bars))
+        dx=span/len(bars)
+        cv.create_text(8,6,anchor="nw",fill=FG,text="彩色：本期应用  ━ 灰线：上期")
+        cv.create_text(right,6,anchor="ne",fill=MUTED,text=format_time(maximum))
+        if day_mode:
+            cv.create_rectangle(left,27,right,38,fill="#303b4a",outline="")
+            for start,end,name in self.trace_strip:
+                x1=left+span*start/86400; x2=left+span*end/86400
+                cv.create_rectangle(x1,27,max(x1+1,x2),38,fill=self.app_color(name),outline="")
+            cv.create_text(left,40,anchor="nw",fill=MUTED,text="00:00")
+            cv.create_text(right,40,anchor="ne",fill=MUTED,text="24:00")
+        for ratio in (0,0.5,1):
+            y=bottom-ratio*plot_h
+            cv.create_line(left,y,right,y,fill="#354050")
+        for i,(label,parts,prior) in enumerate(bars):
+            x=left+i*dx; y=bottom
+            for name,seconds in sorted(parts.items()):
+                if seconds<=0: continue
+                height=plot_h*seconds/maximum
+                cv.create_rectangle(x+1,y-height,x+max(2,dx-2),y,fill=self.app_color(name),outline="")
+                y-=height
+            if prior is not None and prior>0:
+                y=bottom-plot_h*prior/maximum
+                cv.create_line(x+1,y,x+max(2,dx-2),y,fill="#c2c9d4",width=2)
             if len(bars)<=10 or i%max(1,math.ceil(len(bars)/10))==0:
-                cv.create_text(x+dx/2,h-15,fill=FG,text=label,font=("Segoe UI",8))
-        if not any(v or p for _,v,p in bars):
-            cv.create_text(w/2,h/2,fill=MUTED,text="无时间片记录")
+                cv.create_text(x+dx/2,h-10,fill=FG,text=label,font=("Segoe UI",8))
+        if not any(parts or prior for _,parts,prior in bars):
+            cv.create_text((left+right)/2,(top+bottom)/2,fill=MUTED,text="无该时段记录")
 
-    def trace_hours(self,day):
-        hours=[0.0]*24
-        for s,e,duration in self.db.execute("SELECT start,end,seconds FROM usage_segments WHERE day=?", (day.isoformat(),)):
+    def trace_segments(self,bounds,app=None,limit=None):
+        sql="SELECT start,end,app,seconds FROM usage_segments WHERE day>=? AND day<?"
+        args=tuple(bounds)
+        if app is not None:
+            sql+=" AND app=?"; args+=(app,)
+        sql+=" ORDER BY start DESC"
+        if limit is not None:
+            sql+=" LIMIT ?"; args+=(limit,)
+        return self.db.execute(sql,args).fetchall()
+
+    def trace_hour_parts(self,day,app=None):
+        hours=[{} for _ in range(24)]
+        bounds=(day.isoformat(),(day+dt.timedelta(days=1)).isoformat())
+        for s,e,name,duration in self.trace_segments(bounds,app):
             if e<=s: continue
-            while s<e:
+            while s<e and duration>0:
                 local=dt.datetime.fromtimestamp(s)
-                # Use epoch progress to remain monotonic through clock changes.
                 stop=min(e,s+(3600-local.minute*60-local.second-local.microsecond/1000000))
                 if stop<=s: break
-                hours[local.hour]+=min(duration,stop-s); duration=max(0,duration-(stop-s)); s=stop
+                seconds=min(duration,stop-s)
+                bucket=hours[local.hour]
+                bucket[name]=bucket.get(name,0)+seconds
+                duration-=seconds; s=stop
         return hours
+
+    def trace_hours(self,day,app=None):
+        return [sum(parts.values()) for parts in self.trace_hour_parts(day,app)]
+
+    def trace_day_parts(self,bounds,app=None):
+        sql="SELECT day,app,SUM(seconds) FROM usage WHERE day>=? AND day<?"
+        args=tuple(bounds)
+        if app is not None:
+            sql+=" AND app=?"; args+=(app,)
+        result={}
+        for day,name,seconds in self.db.execute(sql+" GROUP BY day,app",args):
+            result.setdefault(day,{})[name]=seconds
+        return result
+
+    def trace_coverage(self,bounds,app=None):
+        sql="SELECT COALESCE(SUM(seconds),0) FROM usage_segments WHERE day>=? AND day<?"
+        args=tuple(bounds)
+        if app is not None:
+            sql+=" AND app=?"; args+=(app,)
+        return self.db.execute(sql,args).fetchone()[0]
+
+    @staticmethod
+    def trace_day_strip(day,segments):
+        # Map recorded intervals to local wall-clock positions; unknown gaps stay empty.
+        midnight=dt.datetime.combine(day,dt.time())
+        result=[]
+        for s,e,name,_duration in segments:
+            start=max(0,min(86400,(dt.datetime.fromtimestamp(s)-midnight).total_seconds()))
+            end=max(0,min(86400,(dt.datetime.fromtimestamp(e)-midnight).total_seconds()))
+            if end>start: result.append((start,end,name))
+        return result
 
     def trace_view(self):
         try: day=dt.date.fromisoformat(self.trace_date.get())
@@ -252,29 +343,69 @@ class App:
         bounds=(a.isoformat(),b.isoformat()); previous=(pa.isoformat(),pb.isoformat())
         sql="SELECT app,SUM(seconds) FROM usage WHERE day>=? AND day<? GROUP BY app"
         current=dict(self.db.execute(sql,bounds)); past=dict(self.db.execute(sql,previous))
-        total=sum(current.values()); prior=sum(past.values())
+        app=self.trace_selected_app
+        overall=sum(current.values())
+        total=current.get(app,0) if app is not None else overall
+        prior=past.get(app,0) if app is not None else sum(past.values())
+        has_current=app in current if app is not None else bool(current)
+        has_past=app in past if app is not None else bool(past)
         today=dt.date.today()
-        past_text=format_time(prior) if past else "无记录"
-        comparison=f" · 环比 {(total-prior)/prior:+.1%}" if current and past and prior>0 and b<=today else ""
-        self.trace_summary.set(f"{a} ~ {b-dt.timedelta(days=1)}\n本期 {format_time(total) if current else '无记录'}   上期 {past_text}{comparison}")
-        rows=[(app,format_time(sec),f"{sec/total:.1%}" if total else "—",format_time(past[app]) if app in past else "—") for app,sec in sorted(current.items(),key=lambda x:(-x[1],x[0]))]
-        self.replace_rows(self.trace_apps,rows)
-        segments=self.db.execute("SELECT start,end,app,seconds FROM usage_segments WHERE day>=? AND day<? ORDER BY start DESC LIMIT 300",bounds).fetchall()
-        rows=[(dt.datetime.fromtimestamp(s).strftime("%m-%d %H:%M:%S"),dt.datetime.fromtimestamp(e).strftime("%m-%d %H:%M:%S"),app,format_time(sec)) for s,e,app,sec in segments]
+        past_text=format_time(prior) if has_past else "无记录"
+        comparison=f" · 环比 {(total-prior)/prior:+.1%}" if has_current and has_past and prior>0 and b<=today else ""
+        self.trace_summary.set(f"{a} ~ {b-dt.timedelta(days=1)}\n本期 {format_time(total) if has_current else '无记录'}   上期 {past_text}{comparison}")
+        self.trace_filter_label.set("全部应用" if app is None else f"{app} · 单应用趋势")
+        names=set(current)|set(past)
+        if app is not None: names.add(app)
+        rows=[(name,format_time(current[name]) if name in current else "—",
+               f"{current[name]/overall:.1%}" if overall and name in current else "—",
+               format_time(past[name]) if name in past else "—")
+              for name in sorted(names,key=lambda name:(-current.get(name,0),-past.get(name,0),name))]
+        self.replace_app_rows(rows)
+        segments=self.trace_segments(bounds,app,limit=None if mode=="日" else 300)
+        rows=[(dt.datetime.fromtimestamp(s).strftime("%m-%d %H:%M:%S"),dt.datetime.fromtimestamp(e).strftime("%m-%d %H:%M:%S"),name,format_time(sec)) for s,e,name,sec in segments[:300]]
         self.replace_rows(self.trace_times,rows)
+        for iid,row in zip(self.trace_times.get_children(),rows):
+            color=self.app_color(row[2])
+            self.trace_times.tag_configure(color,foreground=color)
+            self.trace_times.item(iid,tags=(color,))
+        self.trace_strip=[]
         if mode=="日":
-            hours=self.trace_hours(a); prior_hours=self.trace_hours(pa)
-            self.trace_bars=[(str(h),v,prior_hours[h]) for h,v in enumerate(hours)]
+            self.trace_strip=self.trace_day_strip(a,segments)
+            hours=self.trace_hour_parts(a,app); prior_hours=self.trace_hour_parts(pa,app)
+            self.trace_bars=[(str(h),parts,sum(prior_hours[h].values()) if prior_hours[h] else None) for h,parts in enumerate(hours)]
         else:
-            daily=dict(self.db.execute("SELECT day,SUM(seconds) FROM usage WHERE day>=? AND day<? GROUP BY day",bounds))
-            prior_days=dict(self.db.execute("SELECT day,SUM(seconds) FROM usage WHERE day>=? AND day<? GROUP BY day",previous))
-            self.trace_bars=[(str(i+1) if mode=="月" else "一二三四五六日"[i],daily.get((a+dt.timedelta(days=i)).isoformat(),0) if i<(b-a).days else 0,prior_days.get((pa+dt.timedelta(days=i)).isoformat(),0) if i<(pb-pa).days else None) for i in range(max((b-a).days,(pb-pa).days))]
+            daily=self.trace_day_parts(bounds,app)
+            prior_days=self.trace_day_parts(previous,app)
+            self.trace_bars=[]
+            for i in range(max((b-a).days,(pb-pa).days)):
+                key=(a+dt.timedelta(days=i)).isoformat()
+                previous_key=(pa+dt.timedelta(days=i)).isoformat()
+                parts=daily.get(key,{}) if i<(b-a).days else {}
+                previous_parts=prior_days.get(previous_key,{}) if i<(pb-pa).days else {}
+                label=str(i+1) if mode=="月" else "一二三四五六日"[i]
+                self.trace_bars.append((label,parts,sum(previous_parts.values()) if previous_parts else None))
         self.draw_trace_chart()
-        coverage=self.db.execute("SELECT COALESCE(SUM(seconds),0) FROM usage_segments WHERE day>=? AND day<?",bounds).fetchone()[0]
-        note="前台活跃时长（非物理屏幕亮屏时长）"
+        coverage=self.trace_coverage(bounds,app)
+        note="同色对应同应用；空白表示无记录（非物理亮屏时长）"
         if total-coverage>1: note+=" · 旧记录仅有日汇总，缺少时间戳"
         if a<=today<b: note+=" · 本期未结束，上期为全量"
         self.trace_note.set(note)
+
+    def replace_app_rows(self,rows):
+        tree=self.trace_apps
+        wanted={"app:"+row[0] for row in rows}
+        for iid in tree.get_children():
+            if iid not in wanted: tree.delete(iid)
+        for index,row in enumerate(rows):
+            iid="app:"+row[0]; color=self.app_color(row[0])
+            tree.tag_configure(color,foreground=color)
+            if tree.exists(iid):
+                tree.item(iid,values=row,tags=(color,))
+                tree.move(iid,"",index)
+            else: tree.insert("",index,iid=iid,values=row,tags=(color,))
+        if self.trace_selected_app is not None:
+            iid="app:"+self.trace_selected_app
+            if tree.selection()!=(iid,): tree.selection_set(iid)
 
     @staticmethod
     def replace_rows(tree,rows):

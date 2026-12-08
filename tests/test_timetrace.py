@@ -69,6 +69,23 @@ class TimeTraceTests(unittest.TestCase):
         rows=dict(self.app.db.execute("SELECT app,seconds FROM usage"))
         self.assertEqual(rows,{"editor.exe":1.0,"browser.exe":2.0})
 
+    def test_app_filtered_color_buckets_and_legacy(self):
+        day=dt.date(2026,12,7)
+        bounds=(day.isoformat(),(day+dt.timedelta(days=1)).isoformat())
+        self.app.db.execute("INSERT INTO usage VALUES(?,?,?)",(day.isoformat(),"editor.exe",60))
+        self.sample(dt.datetime(2026,12,7,11,0,1),"editor.exe",2)
+        self.sample(dt.datetime(2026,12,7,11,0,3),"browser.exe",2)
+        buckets=self.app.trace_hour_parts(day)
+        self.assertEqual(buckets[10],{"editor.exe":1.0})
+        self.assertEqual(buckets[11],{"editor.exe":1.0,"browser.exe":2.0})
+        self.assertEqual(self.app.trace_hours(day,"editor.exe")[11],1)
+        self.assertEqual(self.app.trace_day_parts(bounds,"editor.exe"),{day.isoformat():{"editor.exe":62.0}})
+        self.assertEqual(self.app.trace_coverage(bounds,"editor.exe"),2)
+        rows=self.app.trace_segments(bounds,"editor.exe")
+        self.assertTrue(all(row[2]=="editor.exe" for row in rows))
+        self.assertEqual(len(self.app.trace_day_strip(day,rows)),1)
+        self.assertEqual(App.app_color("editor.exe"),App.app_color("EDITOR.EXE"))
+
     def test_sources_compile(self):
         for name in ("WinKit.pyw", "EyeBreak/EyeBreak.pyw"):
             path = ROOT / name
