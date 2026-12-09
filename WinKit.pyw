@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WinKit 0.3.4 - EyeBreak + TimeTrace, one Windows dashboard."""
+"""WinKit 0.3.5 - EyeBreak + TimeTrace, one Windows dashboard."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import traceback
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".winkit"
 WIN = os.name == "nt"

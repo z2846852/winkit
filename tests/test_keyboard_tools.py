@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from keyboard_tools import parse_combo,canonical,Cleaner,source_name,CtrlGesture,Recorder,DOUBLE,BOTH
+from keyboard_tools import parse_combo,canonical,Cleaner,source_name,CtrlGesture,Recorder,DOUBLE,BOTH,ChatGPTWindow
 
 class KeyboardTests(unittest.TestCase):
     def test_parse(self):
@@ -43,3 +43,60 @@ class KeyboardTests(unittest.TestCase):
             r.feed(key,down,now)
         self.assertEqual(r.finish(.3),DOUBLE)
         r=Recorder(); r.feed(27,True,0); self.assertEqual(r.finish(0),"")
+
+class BossWindowTests(unittest.TestCase):
+    def fixture(self):
+        boss=ChatGPTWindow.__new__(ChatGPTWindow)
+        boss.hidden={}; boss.last_active=None
+        identities={1:10,2:10,3:20,4:20}
+        visible={1,2,3}; calls=[]; focused=[]
+        boss.windows=lambda:list(identities.items())
+        boss.identity=lambda hwnd:identities.get(hwnd)
+        boss.visible=lambda hwnd:hwnd in visible
+        boss.iconic=lambda hwnd:hwnd==2
+        boss.zoomed=lambda hwnd:hwnd==3
+        boss.foreground=lambda:3
+        boss.focus=focused.append
+        def show(hwnd,mode):
+            calls.append((hwnd,mode))
+            if mode==0: visible.discard(hwnd)
+            else: visible.add(hwnd)
+            return True
+        boss.show=show
+        return boss,identities,visible,calls,focused
+    def test_batch_hide_restore(self):
+        boss,ids,visible,calls,focused=self.fixture()
+        boss.toggle()
+        self.assertEqual(visible,set())
+        self.assertEqual(set(boss.hidden),{1,2,3})
+        self.assertEqual(calls,[(1,0),(2,0),(3,0)])
+        boss.toggle()
+        self.assertEqual(visible,{1,2,3})
+        self.assertEqual(calls[3:],[(1,8),(2,7),(3,3)])
+        self.assertEqual(focused,[3])
+        self.assertEqual(boss.hidden,{})
+    def test_closed_reused_and_new_windows(self):
+        boss,ids,visible,calls,focused=self.fixture()
+        boss.toggle()
+        del ids[1]; ids[2]=99
+        ids[5]=30; visible.add(5)
+        self.assertEqual(boss.restore(),1)
+        self.assertEqual(visible,{3,5})
+        self.assertEqual(boss.hidden,{})
+    def test_failed_hide_not_tracked(self):
+        boss,ids,visible,calls,focused=self.fixture()
+        show=boss.show
+        boss.show=lambda hwnd,mode:False if hwnd==2 else show(hwnd,mode)
+        boss.toggle()
+        self.assertEqual(set(boss.hidden),{1,3})
+        self.assertEqual(visible,{2})
+    def test_failed_restore_can_retry(self):
+        boss,ids,visible,calls,focused=self.fixture()
+        boss.toggle()
+        show=boss.show
+        boss.show=lambda hwnd,mode:False if hwnd==2 else show(hwnd,mode)
+        self.assertEqual(boss.restore(),2)
+        self.assertEqual(set(boss.hidden),{2})
+        boss.show=show
+        self.assertEqual(boss.restore(),1)
+        self.assertEqual(visible,{1,2,3})

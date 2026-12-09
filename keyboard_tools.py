@@ -106,7 +106,7 @@ class Recorder:
 class ChatGPTWindow:
     """Only operates on verified native ChatGPT.exe top-level windows."""
     def __init__(self,u,k):
-        self.u=u; self.k=k; self.hidden=None
+        self.u=u; self.k=k; self.hidden={}; self.last_active=None
         self.pid=bind(u,"GetWindowThreadProcessId",W.DWORD,W.HWND,C.POINTER(W.DWORD))
         self.open=bind(k,"OpenProcess",W.HANDLE,W.DWORD,W.BOOL,W.DWORD)
         self.query=bind(k,"QueryFullProcessImageNameW",W.BOOL,W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD))
@@ -117,6 +117,8 @@ class ChatGPTWindow:
         self.focus=bind(u,"SetForegroundWindow",W.BOOL,W.HWND)
         self.title=bind(u,"GetWindowTextW",C.c_int,W.HWND,W.LPWSTR,C.c_int)
         self.iconic=bind(u,"IsIconic",W.BOOL,W.HWND)
+        self.zoomed=bind(u,"IsZoomed",W.BOOL,W.HWND)
+        self.style=bind(u,"GetWindowLongW",W.LONG,W.HWND,C.c_int)
         self.owner=bind(u,"GetWindow",W.HWND,W.HWND,W.UINT)
     def identity(self,hwnd):
         if not hwnd: return None
@@ -136,29 +138,42 @@ class ChatGPTWindow:
         @CB
         def visit(hwnd,_):
             buf=C.create_unicode_buffer(512)
-            if self.title(hwnd,buf,len(buf)) and "chatgpt" in buf.value.lower() and not self.owner(hwnd,4):
+            if self.title(hwnd,buf,len(buf)) and not self.owner(hwnd,4) and not self.style(hwnd,-20)&0x80:
                 pid=self.identity(hwnd)
                 if pid: found.append((hwnd,pid))
             return True
         bind(self.u,"EnumWindows",W.BOOL,CB,W.LPARAM)(visit,0)
         return found
     def restore(self):
-        if not self.hidden: return False
-        hwnd,pid=self.hidden; self.hidden=None
-        if self.identity(hwnd)!=pid: return False
-        self.show(hwnd,9); self.focus(hwnd); return True
+        """Restore only windows this instance successfully requested to hide."""
+        restored=0; focusable=[]
+        for hwnd,(pid,mode) in list(self.hidden.items()):
+            if self.identity(hwnd)!=pid:
+                del self.hidden[hwnd]
+                continue
+            if self.visible(hwnd) or self.show(hwnd,mode):
+                del self.hidden[hwnd]; restored+=1
+                if mode!=7: focusable.append(hwnd)
+        if focusable:
+            self.focus(self.last_active if self.last_active in focusable else focusable[0])
+        if not self.hidden: self.last_active=None
+        return restored
     def toggle(self):
-        if self.restore(): return "ChatGPT：已请求显示"
-        candidates=self.windows()
-        foreground=self.foreground()
-        active=next((x for x in candidates if x[0]==foreground and self.visible(x[0]) and not self.iconic(x[0])),None)
-        visible=next((x for x in candidates if self.visible(x[0]) and not self.iconic(x[0])),None)
-        if active or visible:
-            self.hidden=active or visible
-            self.show(self.hidden[0],0); return "ChatGPT：已请求隐藏"
+        if self.hidden:
+            count=self.restore()
+            return "ChatGPT：恢复请求 %d 个窗口，待重试 %d 个"%(count,len(self.hidden))
+        # Snapshot all eligible windows before hiding any; minimized windows
+        # also have WS_VISIBLE and must disappear from taskbar/Alt+Tab.
+        candidates=[(hwnd,pid,7 if self.iconic(hwnd) else 3 if self.zoomed(hwnd) else 8)
+                    for hwnd,pid in self.windows() if self.visible(hwnd)]
+        self.last_active=self.foreground()
+        for hwnd,pid,mode in candidates:
+            if self.identity(hwnd)==pid and self.show(hwnd,0):
+                self.hidden[hwnd]=(pid,mode)
         if candidates:
-            hwnd,_=candidates[0]; self.show(hwnd,9); self.focus(hwnd); return "ChatGPT：已请求显示"
-        return "未找到 ChatGPT 桌面客户端窗口，请先启动客户端（不会隐藏浏览器）"
+            return "ChatGPT：隐藏请求 %d/%d 个窗口"%(len(self.hidden),len(candidates))
+        self.last_active=None
+        return "未找到可见的 ChatGPT 桌面客户端窗口（不会隐藏浏览器或显示原本隐藏的窗口）"
 
 def bind(dll,name,restype,*args):
     f=getattr(dll,name); f.restype=restype; f.argtypes=args; return f
