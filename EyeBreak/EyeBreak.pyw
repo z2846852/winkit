@@ -265,7 +265,7 @@ class Tray:
     def __init__(self,app):
         self.app=app; self.hwnd=None; self.added=False; self.msg=0x8001
         self.commands=queue.SimpleQueue(); self.ready=threading.Event()
-        self.closing=threading.Event(); self.last_open=0.0; self.paused=False; self.remaining=(); self.clean_available=False; self.clean_remaining=0
+        self.closing=threading.Event(); self.last_open=0.0; self.paused=False; self.remaining=(); self.clean_available=False; self.clean_remaining=0; self.boss_available=False
         self.thread=threading.Thread(target=self.run,name='EyeBreakTray',daemon=True)
         self.thread.start(); self.ready.wait(2.0)
     def log(self):
@@ -346,14 +346,14 @@ class Tray:
                 append(menu,1,i,label)  # disabled, snapshot when opening menu
             if self.clean_remaining: append(menu,1,120,'键盘清洁  '+str(self.clean_remaining)+' 秒')
             if self.remaining: append(menu,0x800,0,None)
-            for n,label in [(1,'打开 WinKit'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(5,'键盘清洁 60 秒'),(6,'解除键盘锁定'),(4,'退出 / Exit')]:
-                append(menu,1 if ((n in (5,6) and not self.clean_available) or (n==5 and self.clean_remaining) or (n==6 and not self.clean_remaining)) else 0,n,label)
+            for n,label in [(1,'打开 WinKit'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(5,'键盘清洁 60 秒'),(6,'解除键盘锁定'),(7,'ChatGPT 显示 / 隐藏'),(4,'退出 / Exit')]:
+                append(menu,1 if ((n in (5,6) and not self.clean_available) or (n==5 and self.clean_remaining) or (n==6 and not self.clean_remaining) or (n==7 and not self.boss_available)) else 0,n,label)
             p=W.POINT(); bind(u,'GetCursorPos',W.BOOL,C.POINTER(W.POINT))(C.byref(p))
             bind(u,'SetForegroundWindow',W.BOOL,W.HWND)(self.hwnd)
             cmd=bind(u,'TrackPopupMenu',W.UINT,W.HMENU,W.UINT,C.c_int,C.c_int,C.c_int,W.HWND,C.c_void_p)(menu,0x0100|2,p.x,p.y,0,self.hwnd,None)
             bind(u,'PostMessageW',W.BOOL,W.HWND,W.UINT,W.WPARAM,W.LPARAM)(self.hwnd,0,0,0)
-            if cmd in (1,2,3,4,5,6) and not self.closing.is_set():
-                self.commands.put({1:'open',2:'pause',3:'skip',4:'quit',5:'clean',6:'unlock'}[cmd])
+            if cmd in (1,2,3,4,5,6,7) and not self.closing.is_set():
+                self.commands.put({1:'open',2:'pause',3:'skip',4:'quit',5:'clean',6:'unlock',7:'boss'}[cmd])
         finally: bind(u,'DestroyMenu',W.BOOL,W.HMENU)(menu)
     def close(self):
         self.closing.set()
@@ -370,7 +370,7 @@ class App:
     def __init__(self,root,parent,on_quit):
         self.root=root; self.parent=parent; self.on_quit=on_quit; self.cfg=load_config(); self.overlay=Overlay(root)
         self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0
-        self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.dismiss_requested=False; self.on_clean=None; self.on_unlock=None
+        self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.dismiss_requested=False; self.on_clean=None; self.on_unlock=None; self.on_boss=None
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
         self.tick(); self.poll_tray()
@@ -473,6 +473,7 @@ class App:
         # This runs only on Tk's owning thread, even when root is withdrawn.
         self.tray.paused=self.paused
         self.tray.clean_available=self.on_clean is not None
+        self.tray.boss_available=self.on_boss is not None
         now=time.monotonic(); selected=self.active or self.preview
         lines=[]
         for q in KINDS:
@@ -493,6 +494,7 @@ class App:
             elif cmd=='skip': self.skip()
             elif cmd=='clean' and self.on_clean: self.on_clean()
             elif cmd=='unlock' and self.on_unlock: self.on_unlock()
+            elif cmd=='boss' and self.on_boss: self.on_boss()
         self.root.after(80,self.poll_tray)
     def open_settings(self):
         self.root.deiconify()

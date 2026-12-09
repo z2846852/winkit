@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WinKit 0.3.3 - EyeBreak + TimeTrace, one Windows dashboard."""
+"""WinKit 0.3.4 - EyeBreak + TimeTrace, one Windows dashboard."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import traceback
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".winkit"
 WIN = os.name == "nt"
@@ -118,6 +118,7 @@ class App:
         self.keyboard=KeyboardTools(self,header,DATA)
         self.eye.on_clean=lambda:self.keyboard.start_clean(60)
         self.eye.on_unlock=self.keyboard.stop_clean
+        self.eye.on_boss=self.keyboard.toggle_boss
         self.layout_panels()
         root.protocol("WM_DELETE_WINDOW",self.hide)
         root.after(1000,self.tick)
