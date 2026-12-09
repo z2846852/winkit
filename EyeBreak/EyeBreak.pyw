@@ -210,6 +210,50 @@ class Overlay:
 # Native notification-area icon; no additional modules required.
 class WNDCLASS(C.Structure):
     _fields_=[('style',W.UINT),('lpfnWndProc',WNDPROC),('cbClsExtra',C.c_int),('cbWndExtra',C.c_int),('hInstance',W.HINSTANCE),('hIcon',W.HICON),('hCursor',W.HANDLE),('hbrBackground',W.HBRUSH),('lpszMenuName',W.LPCWSTR),('lpszClassName',W.LPCWSTR)]
+class ReminderChip:
+    """Independent Win32 popup; never owned by the hidden Tk dashboard."""
+    def __init__(self, dismiss):
+        self.dismiss=dismiss; self.hwnd=None; self.label=None; self.button=None
+        self.instance=bind(k,'GetModuleHandleW',W.HMODULE,W.LPCWSTR)(None)
+        self.name='WinKitReminder_'+str(os.getpid())
+        self.proc=WNDPROC(self.wndproc)
+        self.defproc=bind(u,'DefWindowProcW',LRESULT,W.HWND,W.UINT,W.WPARAM,W.LPARAM)
+        wc=WNDCLASS(); wc.lpfnWndProc=self.proc; wc.hInstance=self.instance
+        wc.lpszClassName=self.name; wc.hbrBackground=C.cast(C.c_void_p(16),W.HBRUSH)
+        if not bind(u,'RegisterClassW',W.ATOM,C.POINTER(WNDCLASS))(C.byref(wc)):
+            raise C.WinError(C.get_last_error())
+    def wndproc(self,hwnd,msg,wp,lp):
+        if msg==0x0021: return 3  # MA_NOACTIVATE
+        if msg==0x0111 and (wp&0xffff)==1:
+            self.dismiss(); return 0
+        if msg in (0x0010,0x0202):
+            self.dismiss(); return 0
+        return self.defproc(hwnd,msg,wp,lp)
+    def show(self,value):
+        if not self.hwnd:
+            self.hwnd=create_window(0x08000000|0x80|0x8,self.name,'',0x80000000,0,0,110,30,None,None,self.instance,None)
+            if not self.hwnd: raise C.WinError(C.get_last_error())
+            self.label=create_window(0,'STATIC',value,0x50000201,0,0,78,30,self.hwnd,None,self.instance,None)
+            self.button=create_window(0,'BUTTON','×',0x50000000,78,0,32,30,self.hwnd,C.c_void_p(1),self.instance,None)
+            if not self.label or not self.button:
+                self.hide(); raise C.WinError(C.get_last_error())
+            self.value=value
+        if value!=self.value:
+            bind(u,'SetWindowTextW',W.BOOL,W.HWND,W.LPCWSTR)(self.label,value); self.value=value
+        area=reminder_workarea()
+        if area is None: area=(0,0,u.GetSystemMetrics(0),u.GetSystemMetrics(1))
+        l,t,r,b=area
+        # Position using physical monitor coordinates; keep above the overlay even
+        # when it has just recreated its topmost layered windows.
+        if not set_pos(self.hwnd,C.c_void_p(-1),max(l,r-122),max(t,b-42),110,30,0x0010|0x0040):
+            raise C.WinError(C.get_last_error())
+    def hide(self):
+        if self.hwnd:
+            destroy_window(self.hwnd); self.hwnd=None; self.label=None; self.button=None
+    def close(self):
+        self.hide()
+        bind(u,'UnregisterClassW',W.BOOL,W.LPCWSTR,W.HINSTANCE)(self.name,self.instance)
+
 class NID(C.Structure):
     _fields_=[('cbSize',W.DWORD),('hWnd',W.HWND),('uID',W.UINT),('uFlags',W.UINT),('uCallbackMessage',W.UINT),('hIcon',W.HICON),('szTip',W.WCHAR*128),('dwState',W.DWORD),('dwStateMask',W.DWORD),('szInfo',W.WCHAR*256),('uTimeoutOrVersion',W.UINT),('szInfoTitle',W.WCHAR*64),('dwInfoFlags',W.DWORD),('guidItem',C.c_ubyte*16),('hBalloonIcon',W.HICON)]
 class TRAYMSG(C.Structure):
@@ -221,7 +265,7 @@ class Tray:
     def __init__(self,app):
         self.app=app; self.hwnd=None; self.added=False; self.msg=0x8001
         self.commands=queue.SimpleQueue(); self.ready=threading.Event()
-        self.closing=threading.Event(); self.last_open=0.0; self.paused=False
+        self.closing=threading.Event(); self.last_open=0.0; self.paused=False; self.remaining=(); self.clean_available=False; self.clean_remaining=0
         self.thread=threading.Thread(target=self.run,name='EyeBreakTray',daemon=True)
         self.thread.start(); self.ready.wait(2.0)
     def log(self):
@@ -298,13 +342,18 @@ class Tray:
         if not menu: return
         try:
             append=bind(u,'AppendMenuW',W.BOOL,W.HMENU,W.UINT,C.c_size_t,W.LPCWSTR)
-            for n,label in [(1,'打开 WinKit'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(4,'退出 / Exit')]: append(menu,0,n,label)
+            for i,label in enumerate(self.remaining,100):
+                append(menu,1,i,label)  # disabled, snapshot when opening menu
+            if self.clean_remaining: append(menu,1,120,'键盘清洁  '+str(self.clean_remaining)+' 秒')
+            if self.remaining: append(menu,0x800,0,None)
+            for n,label in [(1,'打开 WinKit'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(5,'键盘清洁 60 秒'),(6,'解除键盘锁定'),(4,'退出 / Exit')]:
+                append(menu,1 if ((n in (5,6) and not self.clean_available) or (n==5 and self.clean_remaining) or (n==6 and not self.clean_remaining)) else 0,n,label)
             p=W.POINT(); bind(u,'GetCursorPos',W.BOOL,C.POINTER(W.POINT))(C.byref(p))
             bind(u,'SetForegroundWindow',W.BOOL,W.HWND)(self.hwnd)
             cmd=bind(u,'TrackPopupMenu',W.UINT,W.HMENU,W.UINT,C.c_int,C.c_int,C.c_int,W.HWND,C.c_void_p)(menu,0x0100|2,p.x,p.y,0,self.hwnd,None)
             bind(u,'PostMessageW',W.BOOL,W.HWND,W.UINT,W.WPARAM,W.LPARAM)(self.hwnd,0,0,0)
-            if cmd in (1,2,3,4) and not self.closing.is_set():
-                self.commands.put({1:'open',2:'pause',3:'skip',4:'quit'}[cmd])
+            if cmd in (1,2,3,4,5,6) and not self.closing.is_set():
+                self.commands.put({1:'open',2:'pause',3:'skip',4:'quit',5:'clean',6:'unlock'}[cmd])
         finally: bind(u,'DestroyMenu',W.BOOL,W.HMENU)(menu)
     def close(self):
         self.closing.set()
@@ -321,7 +370,7 @@ class App:
     def __init__(self,root,parent,on_quit):
         self.root=root; self.parent=parent; self.on_quit=on_quit; self.cfg=load_config(); self.overlay=Overlay(root)
         self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0
-        self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.notice_text=None
+        self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.dismiss_requested=False; self.on_clean=None; self.on_unlock=None
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
         self.tick(); self.poll_tray()
@@ -332,7 +381,7 @@ class App:
     def build(self):
         outer=tk.Frame(self.parent,bg=BG,padx=12,pady=10); outer.pack(fill='both',expand=True)
         head=tk.Frame(outer,bg=BG); head.pack(fill='x')
-        self.label(head,'EyeBreak',19,weight='bold').pack(side='left'); self.label(head,'2.2',10,MUTED).pack(side='left',padx=8)
+        self.label(head,'EyeBreak',19,weight='bold').pack(side='left'); self.label(head,'2.3',10,MUTED).pack(side='left',padx=8)
         self.label(outer,'静音护眼 · 提醒可立即关闭',10,MUTED).pack(anchor='w',pady=(0,12))
         self.body=tk.Frame(outer,bg=BG); self.body.pack(fill='x')
         self.dashboard=tk.Frame(self.body,bg=BG); self.dashboard.pack(fill='x')
@@ -423,6 +472,16 @@ class App:
     def poll_tray(self):
         # This runs only on Tk's owning thread, even when root is withdrawn.
         self.tray.paused=self.paused
+        self.tray.clean_available=self.on_clean is not None
+        now=time.monotonic(); selected=self.active or self.preview
+        lines=[]
+        for q in KINDS:
+            if selected and selected[0]==q: value='进行中 '+fmt(selected[1]-now)
+            elif not self.enabled(q): value='已关闭'
+            else: value=fmt(self.cfg[q+'_min']*60-self.elapsed[q])
+            lines.append(NAMES[q]+'  '+value)
+        if self.paused or self.idle: lines.append('已暂停' if self.paused else '空闲 / 锁屏')
+        self.tray.remaining=tuple(lines)
         if not self.tray.thread.is_alive() and self.root.state()=='withdrawn':
             self.open_settings()  # fallback if native tray thread failed
         while True:
@@ -432,6 +491,8 @@ class App:
             if cmd=='open': self.open_settings()
             elif cmd=='pause': self.toggle_pause()
             elif cmd=='skip': self.skip()
+            elif cmd=='clean' and self.on_clean: self.on_clean()
+            elif cmd=='unlock' and self.on_unlock: self.on_unlock()
         self.root.after(80,self.poll_tray)
     def open_settings(self):
         self.root.deiconify()
@@ -450,50 +511,15 @@ class App:
             for q in KINDS:
                 if self.elapsed[q]>=self.cfg[q+'_min']*60: self.elapsed[q]=0
         self.preview=None; self.active=None; self.overlay.hide(); self.hide_notice()
+    def request_dismiss(self):
+        self.dismiss_requested=True
     def hide_notice(self):
-        if self.notice is not None:
-            self.notice.destroy(); self.notice=None; self.notice_text=None
+        if self.notice is not None: self.notice.hide()
     def show_notice(self,selected,now):
         if not selected:
             self.hide_notice(); return
-        _q,end=selected
-        value=fmt(max(0,end-now))
-        if self.notice is None:
-            area=reminder_workarea()
-            w=tk.Toplevel(self.root); self.notice=w
-            w.withdraw(); w.overrideredirect(True); w.configure(bg=PANEL)
-            w.attributes('-toolwindow',True)
-            w.attributes('-topmost',True)
-            # Only the timer is visible. The whole tiny chip dismisses the break.
-            self.notice_text=tk.Label(w,text=value,bg=PANEL,fg=MUTED,
-                font=('Consolas',10),padx=9,pady=4,bd=0,highlightthickness=0,
-                cursor='hand2',takefocus=False)
-            self.notice_text.pack(fill='both')
-            for widget in (w,self.notice_text):
-                widget.bind('<Button-1>',lambda _event:self.skip())
-            w.bind('<Escape>',lambda _event:self.skip())
-            w.update_idletasks()
-            width=w.winfo_reqwidth(); height=w.winfo_reqheight()
-            if area is None: area=(0,0,w.winfo_screenwidth(),w.winfo_screenheight())
-            left,top,right,bottom=area
-            x=max(left,right-width-12); y=max(top,bottom-height-12)
-            # Use absolute native coordinates, including monitors left of the primary.
-            # Tk negative geometry offsets otherwise mean distance from the right edge.
-            w.geometry(f'{width}x{height}+0+0')
-            w.update_idletasks()
-            hwnd=get_ancestor(w.winfo_id(),2) or w.winfo_id()
-            style=get_long(hwnd,-20)
-            set_long(hwnd,-20,(style|0x08000000|0x80)&~0x40000)
-            set_pos(hwnd,C.c_void_p(-1),x,y,width,height,0x0010|0x0020)
-            # Map Tk's window, but let Win32 position/show it without activation.
-            w.deiconify()
-            w.update_idletasks()
-            hwnd=get_ancestor(w.winfo_id(),2) or w.winfo_id()
-            style=get_long(hwnd,-20)
-            set_long(hwnd,-20,(style|0x08000000|0x80)&~0x40000)
-            set_pos(hwnd,C.c_void_p(-1),x,y,width,height,0x0010|0x0020|0x0040)
-        if self.notice_text.cget('text')!=value:
-            self.notice_text.configure(text=value)
+        if self.notice is None: self.notice=ReminderChip(self.request_dismiss)
+        self.notice.show(fmt(selected[1]-now))
     def reset_timer(self,q):
         self.elapsed[q]=0
         if self.active and self.active[0]==q: self.active=None
@@ -504,17 +530,22 @@ class App:
     def toggle_pause(self):
         self.paused=not self.paused; self.skip(); self.last=time.monotonic(); self.pause_btn.configure(text='继续' if self.paused else '暂停')
     def quit(self): self.on_quit()
-    def shutdown(self): self.save(); self.overlay.hide(); self.hide_notice(); self.tray.close()
+    def shutdown(self):
+        try:
+            self.save(); self.overlay.hide()
+            if self.notice is not None: self.notice.close(); self.notice=None
+        finally: self.tray.close()
     def render(self,now):
         selected=self.active or self.preview
-        self.show_notice(selected,now)
         if selected and not self.overlay_failed:
-            try: self.overlay.show(self.cfg,selected[0],max(0,selected[1]-now))
+            try:
+                self.overlay.show(self.cfg,selected[0],max(0,selected[1]-now))
+                self.show_notice(selected,now)
             except Exception:
-                self.overlay.hide(); self.overlay_failed=True; self.error='描边绘制失败，详见 EyeBreak-error.log'
+                self.overlay.hide(); self.hide_notice(); self.overlay_failed=True; self.error='提醒显示失败，已关闭光晕，详见 EyeBreak-error.log'
                 try: (BASE/'EyeBreak-error.log').write_text(traceback.format_exc(),encoding='utf-8')
                 except OSError: pass
-        else: self.overlay.hide()
+        else: self.overlay.hide(); self.hide_notice()
     def update_dashboard(self,now):
         for q,(dot,clock,info,bar,item,desc) in self.rows.items():
             period=self.cfg[q+'_min']*60; remaining=max(0,period-self.elapsed[q]); color=self.cfg[q+'_color']; selected=self.active or self.preview
@@ -533,6 +564,8 @@ class App:
         else: s='运行中 · 静音 / 点击穿透 / 关闭窗口后托盘运行'
         self.status.set(s)
     def tick(self):
+        if self.dismiss_requested:
+            self.dismiss_requested=False; self.skip()
         now=time.monotonic(); dt=max(0,now-self.last); self.last=now
         if now>=self.next_idle:
             self.next_idle=now+1; self.idle=(self.cfg['idle_sec']>0 and idle_seconds()>=self.cfg['idle_sec']) or not desktop_available()

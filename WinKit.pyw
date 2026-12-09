@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WinKit 0.3.2 - EyeBreak + TimeTrace, one Windows dashboard."""
+"""WinKit 0.3.3 - EyeBreak + TimeTrace, one Windows dashboard."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import traceback
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".winkit"
 WIN = os.name == "nt"
@@ -114,6 +114,10 @@ class App:
         self.timeline(self.panels["time"])
         self.eye_module=eye_module
         self.eye=eye_module.App(root,self.panels["eye"],self.close)
+        from keyboard_tools import KeyboardTools
+        self.keyboard=KeyboardTools(self,header,DATA)
+        self.eye.on_clean=lambda:self.keyboard.start_clean(60)
+        self.eye.on_unlock=self.keyboard.stop_clean
         self.layout_panels()
         root.protocol("WM_DELETE_WINDOW",self.hide)
         root.after(1000,self.tick)
@@ -125,6 +129,7 @@ class App:
         self.eye.hide_settings()
 
     def toggle_panel(self,name):
+        if hasattr(self,"keyboard"): self.keyboard.hide_page()
         previously_any=any(self.panel_visible.values())
         self.panel_visible[name]=not self.panel_visible[name]
         if previously_any and not any(self.panel_visible.values()):
@@ -148,9 +153,9 @@ class App:
         if eye and trace: self.root.minsize(960,620)
         elif eye or trace: self.root.minsize(600,620)
         else:
-            self.root.minsize(600,70)
+            self.root.minsize(600,110)
             self.root.update_idletasks()
-            self.root.geometry(f"{max(600,self.root.winfo_width())}x70")
+            self.root.geometry(f"{max(600,self.root.winfo_width())}x110")
 
     @staticmethod
     def period_bounds(day,mode):
@@ -473,7 +478,8 @@ class App:
         if self.closing:return
         self.closing=True
         try:
-            self.eye.shutdown()
+            try: self.keyboard.close()
+            finally: self.eye.shutdown()
         finally:
             try:
                 self.db.commit(); self.db.close()
