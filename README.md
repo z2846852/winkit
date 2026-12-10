@@ -1,4 +1,4 @@
-# WinKit · v0.3.5
+# WinKit · v0.3.6
 
 Windows 10/11、Python 3.9+（含 tkinter），绿色运行，无额外依赖。
 双击根目录 **WinKit.pyw**。旧 EyeBreak.pyw 入口也转到同一个 WinKit。
@@ -34,3 +34,10 @@ Windows 10/11、Python 3.9+（含 tkinter），绿色运行，无额外依赖。
 直接在 main 修改，不默认创建 PR（详见 AGENTS.md）。
 运行 `python -m unittest discover -s tests -v` 检查统计时间边界、间断、归属及语法。
 Windows 桌面实际光晕、托盘及界面布局需要实机验收，不能由无桌面单元测试替代。
+
+
+### EyeBreak 2.4 / WinKit 0.3.6
+
+- 锁屏不足 180 秒暂停并保留护眼进度，达到 180 秒重置；独立于空闲重置设置。
+- 主循环超过 5 秒的间隔记录为 loop_gap，不再清零。显示失败自动重试，光晕与关闭按钮分别记录。
+- Eye 面板的「统计」显示今日计数及最近 200 条事件；`EyeBreak/EyeBreak-events.jsonl` 持久记录实际时间、提醒 ID、类型、到期后秒数、剩余休息秒数和失败信息。右下角显示到期后的负数时间，仍保留原有自动结束规则。

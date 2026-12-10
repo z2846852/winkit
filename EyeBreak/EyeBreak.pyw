@@ -4,12 +4,17 @@ import ctypes as C
 from ctypes import wintypes as W
 import json, os, sys, time, traceback, math, threading, queue, faulthandler
 from pathlib import Path
+from datetime import datetime
+from collections import Counter
+import uuid
 import tkinter as tk
 from tkinter import ttk, colorchooser, messagebox
 
 APP = 'WinKit'
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'EyeBreak.json'
+EVENTS = BASE / 'EyeBreak-events.jsonl'
+LOCK_RESET_SEC = 180
 DEFAULT = dict(opacity=65, width=32, coverage=100, inset=0, softness=88, breath_sec=5, breath_depth=65,
                look_color='#719b80', blink_color='#7290b6', long_color='#a08ab5',
                look_min=20, look_sec=20, blink_min=30, blink_sec=15,
@@ -366,11 +371,15 @@ BG='#11151d'; PANEL='#1b2230'; TEXT='#e4e9f0'; MUTED='#99a6b9'; ACCENT='#91b6a5'
 def fmt(sec):
     sec=max(0,math.ceil(sec)); m,s=divmod(sec,60); return f'{m:02d}:{s:02d}'
 
+def overdue_fmt(seconds):
+    return '-'+fmt(max(0,math.floor(seconds)))
+
 class App:
     def __init__(self,root,parent,on_quit):
         self.root=root; self.parent=parent; self.on_quit=on_quit; self.cfg=load_config(); self.overlay=Overlay(root)
         self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0
         self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.dismiss_requested=False; self.on_clean=None; self.on_unlock=None; self.on_boss=None
+        self.lock_since=None; self.lock_reset=False; self.locked=False; self.session=None; self.next_retry=0; self.stats_open=False; self.event_error=''; self.dismiss_at=None
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
         self.tick(); self.poll_tray()
@@ -381,7 +390,7 @@ class App:
     def build(self):
         outer=tk.Frame(self.parent,bg=BG,padx=12,pady=10); outer.pack(fill='both',expand=True)
         head=tk.Frame(outer,bg=BG); head.pack(fill='x')
-        self.label(head,'EyeBreak',19,weight='bold').pack(side='left'); self.label(head,'2.3',10,MUTED).pack(side='left',padx=8)
+        self.label(head,'EyeBreak',19,weight='bold').pack(side='left'); self.label(head,'2.4',10,MUTED).pack(side='left',padx=8)
         self.label(outer,'静音护眼 · 提醒可立即关闭',10,MUTED).pack(anchor='w',pady=(0,12))
         self.body=tk.Frame(outer,bg=BG); self.body.pack(fill='x')
         self.dashboard=tk.Frame(self.body,bg=BG); self.dashboard.pack(fill='x')
@@ -402,7 +411,21 @@ class App:
         self.button(footer,'跳过提醒',self.skip).pack(side='left',padx=6)
         self.button(footer,'全部重置',self.reset_all).pack(side='left')
         self.button(footer,'外观 / 周期  ›',self.show_settings).pack(side='right')
+        self.button(footer,'统计',self.show_stats).pack(side='right',padx=3)
         self.label(self.dashboard,size=9,fg=MUTED,textvariable=self.status,anchor='w',wraplength=445,justify='left').pack(fill='x',pady=(9,0))
+        self.stats=tk.Frame(self.body,bg=BG)
+        st=tk.Frame(self.stats,bg=BG); st.pack(fill='x')
+        self.label(st,'Eye 提醒统计',13,weight='bold').pack(side='left')
+        self.button(st,'‹ 倒计时',self.show_dashboard).pack(side='right')
+        self.button(st,'刷新',self.refresh_stats).pack(side='right')
+        self.stats_summary=self.label(self.stats,'',9,MUTED,wraplength=440,justify='left'); self.stats_summary.pack(fill='x',pady=6)
+        table=tk.Frame(self.stats,bg=BG); table.pack(fill='both',expand=True)
+        self.stats_table=ttk.Treeview(table,columns=('time','action','kind','delay','remain'),show='headings',height=15)
+        for key,label,w in [('time','时间',116),('action','事件',96),('kind','类型',62),('delay','到点后',58),('remain','剩余',52)]:
+            self.stats_table.heading(key,text=label); self.stats_table.column(key,width=w,minwidth=40,stretch=True)
+        scroll=ttk.Scrollbar(table,orient='vertical',command=self.stats_table.yview); self.stats_table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right',fill='y'); self.stats_table.pack(side='left',fill='both',expand=True)
+        self.label(self.stats,'到点后为负数；剩余为原设定休息时间。最新 200 条。',9,MUTED,wraplength=440).pack(anchor='w',pady=6)
         self.settings=tk.Frame(self.body,bg=BG)
         top=tk.Frame(self.settings,bg=BG); top.pack(fill='x',pady=(0,8)); self.label(top,'外观与周期',13,weight='bold').pack(side='left'); self.button(top,'‹ 倒计时',self.show_dashboard).pack(side='right')
         a=tk.Frame(self.settings,bg=PANEL,padx=11,pady=8); a.pack(fill='x')
@@ -433,8 +456,42 @@ class App:
         self.label(options,'空闲重置 / 秒',9,MUTED).pack(side='left',padx=(8,3)); v=tk.StringVar(value=str(self.cfg['idle_sec'])); self.vars['idle_sec']=v
         tk.Spinbox(options,from_=0,to=3600,increment=30,width=5,textvariable=v,bg=PANEL,fg=TEXT,insertbackground=TEXT,relief='flat',buttonbackground='#45546b').pack(side='left'); v.trace_add('write',lambda *_:self.number('idle_sec',self.vars['idle_sec'],0,3600))
         bottom=tk.Frame(self.settings,bg=BG); bottom.pack(fill='x',pady=(8,0)); self.button(bottom,'恢复默认',self.reset_defaults).pack(side='left'); self.label(bottom,'自动保存 · 0 = 不重置',9,MUTED).pack(side='right',padx=6)
-    def show_settings(self): self.dashboard.pack_forget(); self.settings.pack(fill='x')
-    def show_dashboard(self): self.stop_preview(); self.settings.pack_forget(); self.dashboard.pack(fill='x')
+    def show_settings(self): self.stats_open=False; self.stats.pack_forget(); self.dashboard.pack_forget(); self.settings.pack(fill='x')
+    def show_dashboard(self): self.stats_open=False; self.stop_preview(); self.settings.pack_forget(); self.stats.pack_forget(); self.dashboard.pack(fill='x')
+    def show_stats(self):
+        self.stop_preview(); self.settings.pack_forget(); self.dashboard.pack_forget(); self.stats.pack(fill='x'); self.stats_open=True; self.refresh_stats()
+    def refresh_stats(self):
+        from collections import deque
+        recent=deque(maxlen=200); counts=Counter(); today=datetime.now().date().isoformat()
+        try:
+            with EVENTS.open(encoding='utf-8') as f:
+                for line in f:
+                    try: row=json.loads(line)
+                    except ValueError: continue
+                    if not isinstance(row,dict): continue
+                    recent.append(row)
+                    if str(row.get('time','')).startswith(today): counts[row.get('event','')]+=1
+        except FileNotFoundError: pass
+        except OSError as e: self.event_error=str(e)
+        names={'due':'到期','overlay_shown':'光晕亮起','chip_shown':'按钮显示','click':'点击关闭','timeout':'自动结束','skip':'手动跳过','lock_reset':'锁屏重置','idle_reset':'空闲重置','lock':'锁屏','unlock':'解锁','render_error':'显示失败','loop_gap':'循环中断','reset':'手动重置','pause':'暂停','exit':'退出'}
+        self.stats_summary.configure(text=f"今日：到期 {counts['due']} · 亮起 {counts['overlay_shown']} · 点击 {counts['click']} · 超时 {counts['timeout']} · 显示失败 {counts['render_error']}"+(' · 日志错误 '+self.event_error if self.event_error else ''))
+        self.stats_table.delete(*self.stats_table.get_children())
+        for row in reversed(recent):
+            delay=row.get('overdue_sec'); remain=row.get('remaining_sec')
+            self.stats_table.insert('', 'end',values=(str(row.get('time',''))[5:19].replace('T',' '),names.get(row.get('event'),row.get('event','')),NAMES.get(row.get('kind'),''),overdue_fmt(delay) if isinstance(delay,(int,float)) else '',fmt(remain) if isinstance(remain,(int,float)) else ''))
+    def record(self,event,now=None,**extra):
+        now=time.monotonic() if now is None else now
+        row=dict(time=datetime.now().astimezone().isoformat(timespec='milliseconds'),event=event)
+        if self.session:
+            row.update(id=self.session['id'],kind=self.session['kind'],overdue_sec=round(max(0,now-self.session['due']),3),remaining_sec=round(max(0,self.active[1]-now),3) if self.active else 0)
+        row.update(extra)
+        try:
+            with EVENTS.open('a',encoding='utf-8') as f: f.write(json.dumps(row,ensure_ascii=False)+'\n')
+        except OSError as e: self.event_error=str(e)
+        if self.stats_open: self.refresh_stats()
+    def finish(self,reason,now=None):
+        if self.active: self.record(reason,now)
+        self.active=None; self.session=None; self.overlay_failed=False; self.next_retry=0
     def number(self,key,var,lo,hi):
         try: n=int(var.get())
         except ValueError: return
@@ -507,13 +564,14 @@ class App:
         q=q or self.preview_kind.get(); self.preview_kind.set(q); self.overlay_failed=False; self.error=''
         self.preview=(q,time.monotonic()+max(10,min(30,self.cfg[q+'_sec'])))
     def stop_preview(self): self.preview=None
-    def skip(self):
+    def skip(self,reason='skip',now=None):
         # Dismiss the entire current reminder, including actions already due.
         if self.active:
             for q in KINDS:
                 if self.elapsed[q]>=self.cfg[q+'_min']*60: self.elapsed[q]=0
-        self.preview=None; self.active=None; self.overlay.hide(); self.hide_notice()
+        self.finish(reason,now); self.preview=None; self.overlay.hide(); self.hide_notice()
     def request_dismiss(self):
+        if not self.dismiss_requested: self.dismiss_at=time.monotonic()
         self.dismiss_requested=True
     def hide_notice(self):
         if self.notice is not None: self.notice.hide()
@@ -521,33 +579,48 @@ class App:
         if not selected:
             self.hide_notice(); return
         if self.notice is None: self.notice=ReminderChip(self.request_dismiss)
-        self.notice.show(fmt(selected[1]-now))
+        self.notice.show(overdue_fmt(now-self.session['due']) if self.active and self.session else fmt(selected[1]-now))
     def reset_timer(self,q):
         self.elapsed[q]=0
-        if self.active and self.active[0]==q: self.active=None
+        if self.active and self.active[0]==q: self.finish('reset')
         if self.preview and self.preview[0]==q: self.preview=None
     def reset_all(self):
         for q in KINDS: self.reset_timer(q)
         self.skip(); self.last=time.monotonic()
     def toggle_pause(self):
-        self.paused=not self.paused; self.skip(); self.last=time.monotonic(); self.pause_btn.configure(text='继续' if self.paused else '暂停')
+        self.paused=not self.paused; self.skip('pause'); self.last=time.monotonic(); self.pause_btn.configure(text='继续' if self.paused else '暂停')
     def quit(self): self.on_quit()
     def shutdown(self):
         try:
-            self.save(); self.overlay.hide()
+            self.finish('exit'); self.save(); self.overlay.hide()
             if self.notice is not None: self.notice.close(); self.notice=None
         finally: self.tray.close()
     def render(self,now):
         selected=self.active or self.preview
-        if selected and not self.overlay_failed:
-            try:
-                self.overlay.show(self.cfg,selected[0],max(0,selected[1]-now))
-                self.show_notice(selected,now)
-            except Exception:
-                self.overlay.hide(); self.hide_notice(); self.overlay_failed=True; self.error='提醒显示失败，已关闭光晕，详见 EyeBreak-error.log'
-                try: (BASE/'EyeBreak-error.log').write_text(traceback.format_exc(),encoding='utf-8')
-                except OSError: pass
-        else: self.overlay.hide(); self.hide_notice()
+        if not selected or self.idle or self.locked:
+            self.overlay.hide(); self.hide_notice(); return
+        if now<self.next_retry: return
+        errors=[]
+        try:
+            self.overlay.show(self.cfg,selected[0],max(0,selected[1]-now))
+            if not self.overlay.windows: raise RuntimeError('No monitor overlay windows')
+            if self.session and self.active and self.overlay.last_alpha>0 and not self.session['lit']:
+                self.session['lit']=True; self.record('overlay_shown',time.monotonic())
+        except Exception as e:
+            self.overlay.hide(); errors.append('overlay: '+repr(e))
+        try:
+            self.show_notice(selected,now)
+            if self.session and self.active and not self.session['chip']:
+                self.session['chip']=True; self.record('chip_shown',time.monotonic())
+        except Exception as e:
+            self.hide_notice(); errors.append('chip: '+repr(e))
+        if errors:
+            if not self.overlay_failed: self.record('render_error',now,detail='; '.join(errors))
+            self.overlay_failed=True; self.next_retry=now+1
+            self.error='提醒显示异常，自动重试；详见 EyeBreak-events.jsonl'
+        else:
+            if self.overlay_failed: self.error=''
+            self.overlay_failed=False; self.next_retry=0
     def update_dashboard(self,now):
         for q,(dot,clock,info,bar,item,desc) in self.rows.items():
             period=self.cfg[q+'_min']*60; remaining=max(0,period-self.elapsed[q]); color=self.cfg[q+'_color']; selected=self.active or self.preview
@@ -560,35 +633,71 @@ class App:
             bar.coords(item,0,0,max(0,min(1,ratio))*max(1,bar.winfo_width()),4); bar.itemconfigure(item,fill=color)
         if self.error: s=self.error
         elif self.paused: s='已暂停 · 继续后恢复计时'
-        elif self.idle: s='空闲 / 锁屏 · 已重置计时'
+        elif self.locked: s='锁屏 · '+('已重置计时' if self.lock_reset else '保留计时，满 180 秒重置')
+        elif self.idle: s='空闲 · 已重置计时'
         elif self.active: s='休息中 · 其余周期暂停；到期动作排队'
         elif self.preview: s='预览中 · 自动结束'
         else: s='运行中 · 静音 / 点击穿透 / 关闭窗口后托盘运行'
         self.status.set(s)
     def tick(self):
+        try:
+            self.tick_once()
+        except Exception:
+            self.error='计时循环异常，自动恢复'
+            try: self.record('loop_error',detail=traceback.format_exc())
+            except Exception: pass
+        finally:
+            self.root.after(40 if (self.active or self.preview) and not self.overlay_failed and not self.locked else 200,self.tick)
+    def tick_once(self):
         if self.dismiss_requested:
-            self.dismiss_requested=False; self.skip()
+            self.dismiss_requested=False; self.skip('click',self.dismiss_at); self.dismiss_at=None
         now=time.monotonic(); dt=max(0,now-self.last); self.last=now
+        if dt>5:
+            self.record('loop_gap',now,gap_sec=round(dt,3))
+            dt=0
         if now>=self.next_idle:
-            self.next_idle=now+1; self.idle=(self.cfg['idle_sec']>0 and idle_seconds()>=self.cfg['idle_sec']) or not desktop_available()
-        if dt>5 or self.idle:
-            if not self.was_idle or dt>5:
-                self.elapsed={q:0.0 for q in KINDS}; self.active=None; self.preview=None
+            self.next_idle=now+1
+            locked=not desktop_available()
+            if locked and not self.locked:
+                self.lock_since=now; self.lock_reset=False; self.record('lock',now)
+            if not locked and self.locked:
+                duration=max(0,now-self.lock_since)
+                if duration>=LOCK_RESET_SEC and not self.lock_reset:
+                    self.record('lock_reset',now,lock_sec=round(duration,3)); self.finish('lock_reset_end',now)
+                    self.elapsed={q:0.0 for q in KINDS}; self.preview=None; self.lock_reset=True
+                elif self.active and not self.lock_reset:
+                    self.active=(self.active[0],self.active[1]+duration)
+                    if self.session: self.session['due']+=duration
+                self.record('unlock',now,lock_sec=round(duration,3)); self.lock_since=None; dt=0
+            self.locked=locked
+            self.idle=not locked and self.cfg['idle_sec']>0 and idle_seconds()>=self.cfg['idle_sec']
+        if self.locked:
+            if not self.lock_reset and now-self.lock_since>=LOCK_RESET_SEC:
+                self.record('lock_reset',now,lock_sec=round(now-self.lock_since,3)); self.finish('lock_reset_end',now)
+                self.elapsed={q:0.0 for q in KINDS}; self.preview=None; self.lock_reset=True
+            self.was_idle=False; dt=0
+        elif self.idle:
+            if not self.was_idle:
+                self.record('idle_reset',now); self.finish('idle_reset_end',now)
+                self.elapsed={q:0.0 for q in KINDS}; self.preview=None
             self.was_idle=True; dt=0
-        else: self.was_idle=False
-        if self.preview and now>=self.preview[1]: self.preview=None
-        if self.active and now>=self.active[1]: self.active=None
-        if not self.paused and not self.idle and not self.active and not self.preview:
-            for q in KINDS:
-                if self.enabled(q): self.elapsed[q]=min(self.cfg[q+'_min']*60,self.elapsed[q]+dt)
-            due=[q for q in KINDS if self.enabled(q) and self.elapsed[q]>=self.cfg[q+'_min']*60]
-            if due:
-                q=due[-1]; self.active=(q,now+self.cfg[q+'_sec']); self.elapsed[q]=0
-                # Other due reminders retain zero remaining and run after this break.
+        else:
+            if self.was_idle: dt=0
+            self.was_idle=False
+            if self.preview and now>=self.preview[1]: self.preview=None
+            if self.active and now>=self.active[1]: self.finish('timeout',now)
+            if not self.paused and not self.active and not self.preview:
+                for q in KINDS:
+                    if self.enabled(q): self.elapsed[q]=min(self.cfg[q+'_min']*60,self.elapsed[q]+dt)
+                due=[q for q in KINDS if self.enabled(q) and self.elapsed[q]>=self.cfg[q+'_min']*60]
+                if due:
+                    q=due[-1]; self.active=(q,now+self.cfg[q+'_sec']); self.elapsed[q]=0
+                    self.session=dict(id=uuid.uuid4().hex,kind=q,due=now,lit=False,chip=False)
+                    self.overlay_failed=False; self.next_retry=0; self.error=''
+                    self.record('due',now)
         self.render(now)
         if now-self.last_ui>=0.2:
             self.last_ui=now; self.update_dashboard(now)
-        self.root.after(40 if (self.active or self.preview) and not self.overlay_failed else 200,self.tick)
 
 if __name__=='__main__':
     # Legacy double-click entry opens the same application, never a second UI.
