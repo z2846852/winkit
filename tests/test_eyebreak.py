@@ -27,7 +27,7 @@ def build_app(clock, desktop, idle):
     app.enabled = lambda q: q == "look"
     app.elapsed = dict.fromkeys(ns["KINDS"], 0.0)
     app.root, app.overlay, app.notice = Mock(), Mock(), Mock()
-    app.tray=SimpleNamespace(display_off=False,display_wake=0)
+    app.tray=SimpleNamespace(display_off=False,display_wake=0,session_locked=False)
     app.quiet_kind=app.queued_dark=None
     app.quiet_until=app.notice_retry_at=0.0
     app.display_seen=0
@@ -163,6 +163,20 @@ class EyeBreakReminderTests(unittest.TestCase):
         self.advance(1)
         self.assertIsNone(self.app.quiet_kind)
         self.assertEqual(self.app.elapsed["look"],7)
+
+    def test_native_lock_notification_defers_even_before_desktop_poll(self):
+        self.app.elapsed["look"]=59.9
+        self.app.next_idle=self.clock[0]+1
+        self.app.tray.session_locked=True
+        self.advance(.2)
+        self.assertIsNone(self.app.active)
+        self.app.overlay.show.assert_not_called()
+        self.app.tray.session_locked=False
+        self.app.tray.display_wake+=1
+        self.advance(.2)
+        self.advance(.2)
+        self.assertIsNone(self.app.active)
+        self.app.notice.show.assert_called_with("下次 01:00")
 
     def test_right_click_reset_and_rest(self):
         self.app.quiet_kind="look"

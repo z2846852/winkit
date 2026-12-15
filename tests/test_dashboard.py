@@ -49,12 +49,22 @@ class DashboardTests(unittest.TestCase):
         app.dashboard_style(root)
         root.geometry("436x515")
         app.timeline(root)
+        # Windows maps a toplevel via window-manager events, not idle layout alone.
+        root.deiconify()
+        root.update()
         app.trace_date.set("2026-01-02")
         for mode in ("日", "周", "月"):
             app.trace_mode.set(mode)
             app.trace_view()
-            root.update_idletasks()
-            for tree in (app.trace_apps, app.trace_times):
-                self.assertTrue(tree.winfo_ismapped())
-                self.assertGreaterEqual(tree.winfo_height(), 54)
+            root.update()
+            for name, tree in (("apps", app.trace_apps), ("times", app.trace_times)):
+                frame = tree.master
+                details = (f"{mode}/{name} root={root.winfo_geometry()} state={root.state()} "
+                           f"mapped={root.winfo_ismapped()} scaling={root.tk.call('tk', 'scaling')} "
+                           f"tables={frame.master.winfo_geometry()} frame={frame.winfo_geometry()} "
+                           f"tree={tree.winfo_geometry()} mapped={tree.winfo_ismapped()}")
+                self.assertTrue(tree.winfo_ismapped(), details)
+                self.assertGreaterEqual(tree.winfo_height(), 54, details)
+                self.assertLessEqual(tree.winfo_rooty() + tree.winfo_height(),
+                                     root.winfo_rooty() + root.winfo_height(), details)
             self.assertEqual(app.trace_summary.get(), "00:02:30")

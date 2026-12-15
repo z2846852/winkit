@@ -299,7 +299,8 @@ class Tray:
     """
     def __init__(self,app):
         self.app=app; self.hwnd=None; self.added=False; self.msg=0x8001
-        self.power_handle=None; self.display_off=False; self.display_wake=0
+        self.power_handle=None; self.session_notify=None; self.session_locked=False
+        self.display_off=False; self.display_wake=0
         self.commands=queue.SimpleQueue(); self.ready=threading.Event()
         self.closing=threading.Event(); self.last_open=0.0; self.paused=False; self.remaining=(); self.clean_available=False; self.clean_remaining=0; self.boss_available=False
         self.thread=threading.Thread(target=self.run,name='EyeBreakTray',daemon=True)
@@ -325,6 +326,12 @@ class Tray:
             if not self.hwnd: raise C.WinError(C.get_last_error())
             guid=(C.c_ubyte*16).from_buffer_copy(SESSION_DISPLAY_GUID)
             self.power_handle=bind(u,'RegisterPowerSettingNotification',W.HANDLE,W.HANDLE,C.c_void_p,W.DWORD)(self.hwnd,C.byref(guid),0)
+            try:
+                wts=C.WinDLL('wtsapi32',use_last_error=True)
+                if bind(wts,'WTSRegisterSessionNotification',W.BOOL,W.HWND,W.DWORD)(self.hwnd,0):
+                    self.session_notify=bind(wts,'WTSUnRegisterSessionNotification',W.BOOL,W.HWND)
+            except OSError:
+                pass  # desktop availability is also polled when WTS is unavailable
             self.notify=bind(shell,'Shell_NotifyIconW',W.BOOL,W.DWORD,C.POINTER(NID))
             self.nid=NID(); self.nid.cbSize=C.sizeof(NID); self.nid.hWnd=self.hwnd; self.nid.uID=1; self.nid.uFlags=7; self.nid.uCallbackMessage=self.msg
             self.nid.hIcon=bind(u,'LoadIconW',W.HICON,W.HINSTANCE,C.c_void_p)(None,C.c_void_p(32512)); self.nid.szTip=APP
@@ -350,6 +357,8 @@ class Tray:
             self.ready.set()
             if self.added:
                 self.notify(2,C.byref(self.nid)); self.added=False
+            if self.session_notify:
+                self.session_notify(self.hwnd)
             if self.power_handle:
                 bind(u,'UnregisterPowerSettingNotification',W.BOOL,W.HANDLE)(self.power_handle)
             if self.hwnd:
@@ -358,6 +367,12 @@ class Tray:
                 bind(u,'UnregisterClassW',W.BOOL,W.LPCWSTR,W.HINSTANCE)(self.name,self.instance)
     def wndproc(self,hwnd,msg,wp,lp):
         try:
+            if msg==0x02b1:  # WM_WTSSESSION_CHANGE
+                if wp==7:
+                    self.session_locked=True
+                elif wp==8:
+                    self.session_locked=False; self.display_wake+=1
+                return 0
             if msg==0x0218:  # WM_POWERBROADCAST
                 if wp==0x8013 and lp:  # PBT_POWERSETTINGCHANGE
                     header=C.string_at(lp,20)
@@ -619,7 +634,7 @@ class App:
             if self.notice is not None: self.notice.close(); self.notice=None
         finally: self.tray.close()
     def render(self,now):
-        if self.locked_since is not None or self.tray.display_off:
+        if self.locked_since is not None or self.tray.session_locked or self.tray.display_off:
             self.overlay.hide(); self.hide_notice(); return
         selected=self.active or self.preview
         if not selected or self.overlay_failed:
@@ -679,9 +694,10 @@ class App:
         resumed=False
         screen_wake=self.tray.display_wake!=self.display_seen
         self.display_seen=self.tray.display_wake
-        if now>=self.next_idle:
+        lock_signal=self.tray.session_locked
+        if now>=self.next_idle or screen_wake or (lock_signal and self.locked_since is None):
             self.next_idle=now+1
-            if not desktop_available():
+            if lock_signal or not desktop_available():
                 if self.locked_since is None:
                     self.locked_since=now
             elif self.locked_since is not None:
