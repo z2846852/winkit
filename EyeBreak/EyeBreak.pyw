@@ -15,6 +15,7 @@ DEFAULT = dict(opacity=65, width=32, coverage=100, inset=0, softness=88, breath_
                look_min=20, look_sec=20, blink_min=30, blink_sec=15,
                long_min=60, long_sec=120, idle_sec=180, long_enabled=True,
                blink_enabled=True, all_monitors=True)
+LOCK_RESET_SECONDS = 180
 KINDS = ('look','blink','long')
 NAMES = {'look':'远眺','blink':'眨眼 / 闭目','long':'起身休息'}
 if sys.platform != 'win32':
@@ -226,7 +227,7 @@ class ReminderChip:
         if msg==0x0021: return 3  # MA_NOACTIVATE
         if msg==0x0111 and (wp&0xffff)==1:
             self.dismiss(); return 0
-        if msg in (0x0010,0x0202):
+        if msg==0x0010:  # WM_CLOSE; background clicks do not dismiss
             self.dismiss(); return 0
         return self.defproc(hwnd,msg,wp,lp)
     def show(self,value):
@@ -369,7 +370,7 @@ def fmt(sec):
 class App:
     def __init__(self,root,parent,on_quit):
         self.root=root; self.parent=parent; self.on_quit=on_quit; self.cfg=load_config(); self.overlay=Overlay(root)
-        self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0
+        self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0; self.locked_since=None
         self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.dismiss_requested=False; self.on_clean=None; self.on_unlock=None; self.on_boss=None
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
@@ -521,7 +522,7 @@ class App:
         if not selected:
             self.hide_notice(); return
         if self.notice is None: self.notice=ReminderChip(self.request_dismiss)
-        self.notice.show(fmt(selected[1]-now))
+        self.notice.show('已到点' if self.active and now>=selected[1] else fmt(selected[1]-now))
     def reset_timer(self,q):
         self.elapsed[q]=0
         if self.active and self.active[0]==q: self.active=None
@@ -538,10 +539,13 @@ class App:
             if self.notice is not None: self.notice.close(); self.notice=None
         finally: self.tray.close()
     def render(self,now):
-        selected=self.active or self.preview
+        selected=(self.active or self.preview) if self.locked_since is None else None
         if selected and not self.overlay_failed:
             try:
-                self.overlay.show(self.cfg,selected[0],max(0,selected[1]-now))
+                # Only a preview fades out at its deadline. The real reminder
+                # stays visible until the user dismisses it.
+                remaining=max(0,selected[1]-now)
+                self.overlay.show(self.cfg,selected[0],max(0.65,remaining) if self.active else remaining)
                 self.show_notice(selected,now)
             except Exception:
                 self.overlay.hide(); self.hide_notice(); self.overlay_failed=True; self.error='提醒显示失败，已关闭光晕，详见 EyeBreak-error.log'
@@ -560,8 +564,10 @@ class App:
             bar.coords(item,0,0,max(0,min(1,ratio))*max(1,bar.winfo_width()),4); bar.itemconfigure(item,fill=color)
         if self.error: s=self.error
         elif self.paused: s='已暂停 · 继续后恢复计时'
-        elif self.idle: s='空闲 / 锁屏 · 已重置计时'
+        elif self.locked_since is not None: s='锁屏 · 暂停计时'
+        elif self.active and now>=self.active[1]: s='休息时间已到 · 点 × 关闭提醒'
         elif self.active: s='休息中 · 其余周期暂停；到期动作排队'
+        elif self.idle: s='空闲 · 已重置计时'
         elif self.preview: s='预览中 · 自动结束'
         else: s='运行中 · 静音 / 点击穿透 / 关闭窗口后托盘运行'
         self.status.set(s)
@@ -569,15 +575,29 @@ class App:
         if self.dismiss_requested:
             self.dismiss_requested=False; self.skip()
         now=time.monotonic(); dt=max(0,now-self.last); self.last=now
+        resumed=False
         if now>=self.next_idle:
-            self.next_idle=now+1; self.idle=(self.cfg['idle_sec']>0 and idle_seconds()>=self.cfg['idle_sec']) or not desktop_available()
-        if dt>5 or self.idle:
-            if not self.was_idle or dt>5:
-                self.elapsed={q:0.0 for q in KINDS}; self.active=None; self.preview=None
-            self.was_idle=True; dt=0
-        else: self.was_idle=False
+            self.next_idle=now+1
+            if not desktop_available():
+                if self.locked_since is None:
+                    self.locked_since=now
+            elif self.locked_since is not None:
+                resumed=True
+                if now-self.locked_since>=LOCK_RESET_SECONDS:
+                    self.elapsed={q:0.0 for q in KINDS}
+                self.locked_since=None
+            self.idle=(self.locked_since is not None or
+                       (self.cfg['idle_sec']>0 and idle_seconds()>=self.cfg['idle_sec']))
+        reset_due=self.idle and (self.locked_since is None or
+                                 now-self.locked_since>=LOCK_RESET_SECONDS)
+        if reset_due and not self.was_idle:
+            self.elapsed={q:0.0 for q in KINDS}
+        self.was_idle=reset_due
+        if self.locked_since is not None:
+            self.preview=None
+        if self.idle or resumed or dt>5:
+            dt=0
         if self.preview and now>=self.preview[1]: self.preview=None
-        if self.active and now>=self.active[1]: self.active=None
         if not self.paused and not self.idle and not self.active and not self.preview:
             for q in KINDS:
                 if self.enabled(q): self.elapsed[q]=min(self.cfg[q+'_min']*60,self.elapsed[q]+dt)
