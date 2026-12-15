@@ -367,10 +367,16 @@ BG='#11151d'; PANEL='#1b2230'; TEXT='#e4e9f0'; MUTED='#99a6b9'; ACCENT='#91b6a5'
 def fmt(sec):
     sec=max(0,math.ceil(sec)); m,s=divmod(sec,60); return f'{m:02d}:{s:02d}'
 
+def fmt_reminder(sec):
+    if sec >= 0:
+        return fmt(sec)
+    overdue=math.floor(-sec)
+    return '-'+fmt(overdue) if overdue else '00:00'
+
 class App:
     def __init__(self,root,parent,on_quit):
         self.root=root; self.parent=parent; self.on_quit=on_quit; self.cfg=load_config(); self.overlay=Overlay(root)
-        self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0; self.locked_since=None
+        self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0; self.locked_since=None; self.unlocked_at=None
         self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.dismiss_requested=False; self.on_clean=None; self.on_unlock=None; self.on_boss=None
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
@@ -522,7 +528,7 @@ class App:
         if not selected:
             self.hide_notice(); return
         if self.notice is None: self.notice=ReminderChip(self.request_dismiss)
-        self.notice.show('已到点' if self.active and now>=selected[1] else fmt(selected[1]-now))
+        self.notice.show(fmt_reminder(selected[1]-now) if self.active else fmt(selected[1]-now))
     def reset_timer(self,q):
         self.elapsed[q]=0
         if self.active and self.active[0]==q: self.active=None
@@ -559,13 +565,13 @@ class App:
                 remaining=max(0,selected[1]-now); total=self.cfg[q+'_sec'] if self.active else max(10,min(30,self.cfg[q+'_sec'])); ratio=remaining/max(1,total); prefix='休息中' if self.active else '预览中'; fg=color
             elif not self.enabled(q): ratio=0; prefix='已关闭'; fg=MUTED
             else: ratio=self.elapsed[q]/period; prefix='下次提醒'; fg=TEXT
-            dot.configure(fg=color); clock.configure(text='--:--' if not self.enabled(q) and not (selected and selected[0]==q) else fmt(remaining),fg=fg)
+            dot.configure(fg=color); clock.configure(text='--:--' if not self.enabled(q) and not (selected and selected[0]==q) else (fmt_reminder(selected[1]-now) if self.active and selected[0]==q else fmt(remaining)),fg=fg)
             info.configure(text=f'{prefix}  ·  {desc}  ·  {self.cfg[q+"_sec"]}秒')
             bar.coords(item,0,0,max(0,min(1,ratio))*max(1,bar.winfo_width()),4); bar.itemconfigure(item,fill=color)
         if self.error: s=self.error
         elif self.paused: s='已暂停 · 继续后恢复计时'
         elif self.locked_since is not None: s='锁屏 · 暂停计时'
-        elif self.active and now>=self.active[1]: s='休息时间已到 · 点 × 关闭提醒'
+        elif self.active and now>=self.active[1]: s='超时计时 · 点 × 关闭提醒'
         elif self.active: s='休息中 · 其余周期暂停；到期动作排队'
         elif self.idle: s='空闲 · 已重置计时'
         elif self.preview: s='预览中 · 自动结束'
@@ -586,8 +592,14 @@ class App:
                 if now-self.locked_since>=LOCK_RESET_SECONDS:
                     self.elapsed={q:0.0 for q in KINDS}
                 self.locked_since=None
+                self.unlocked_at=now
+            # The input-idle counter may still include time on the lock screen.
+            # Only count idle time after unlocking when deciding to reset.
+            idle_for=idle_seconds() if self.locked_since is None else 0
+            if self.unlocked_at is not None:
+                idle_for=min(idle_for,now-self.unlocked_at)
             self.idle=(self.locked_since is not None or
-                       (self.cfg['idle_sec']>0 and idle_seconds()>=self.cfg['idle_sec']))
+                       (self.cfg['idle_sec']>0 and idle_for>=self.cfg['idle_sec']))
         reset_due=self.idle and (self.locked_since is None or
                                  now-self.locked_since>=LOCK_RESET_SECONDS)
         if reset_due and not self.was_idle:
