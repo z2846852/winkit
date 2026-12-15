@@ -2,7 +2,7 @@
 """EyeBreak for Windows. Python 3.8+; standard library only."""
 import ctypes as C
 from ctypes import wintypes as W
-import json, os, sys, time, traceback, math, threading, queue, faulthandler
+import json, os, sys, time, traceback, math, threading, queue, faulthandler, uuid
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, colorchooser, messagebox
@@ -16,6 +16,8 @@ DEFAULT = dict(opacity=65, width=32, coverage=100, inset=0, softness=88, breath_
                long_min=60, long_sec=120, idle_sec=180, long_enabled=True,
                blink_enabled=True, all_monitors=True)
 LOCK_RESET_SECONDS = 180
+WAKE_QUIET_SECONDS = 5
+SESSION_DISPLAY_GUID = uuid.UUID('2B84C20E-AD23-4DDF-93DB-05FFBD7EFCA5').bytes_le
 KINDS = ('look','blink','long')
 NAMES = {'look':'远眺','blink':'眨眼 / 闭目','long':'起身休息'}
 if sys.platform != 'win32':
@@ -213,8 +215,8 @@ class WNDCLASS(C.Structure):
     _fields_=[('style',W.UINT),('lpfnWndProc',WNDPROC),('cbClsExtra',C.c_int),('cbWndExtra',C.c_int),('hInstance',W.HINSTANCE),('hIcon',W.HICON),('hCursor',W.HANDLE),('hbrBackground',W.HBRUSH),('lpszMenuName',W.LPCWSTR),('lpszClassName',W.LPCWSTR)]
 class ReminderChip:
     """Independent Win32 popup; never owned by the hidden Tk dashboard."""
-    def __init__(self, dismiss):
-        self.dismiss=dismiss; self.hwnd=None; self.label=None; self.button=None
+    def __init__(self, dismiss, context):
+        self.dismiss=dismiss; self.context=context; self.hwnd=None; self.label=None; self.button=None
         self.instance=bind(k,'GetModuleHandleW',W.HMODULE,W.LPCWSTR)(None)
         self.name='WinKitReminder_'+str(os.getpid())
         self.proc=WNDPROC(self.wndproc)
@@ -227,18 +229,28 @@ class ReminderChip:
         if msg==0x0021: return 3  # MA_NOACTIVATE
         if msg==0x0111 and (wp&0xffff)==1:
             self.dismiss(); return 0
+        if msg==0x007b:  # WM_CONTEXTMENU, including right-click on a child control
+            self.context(); return 0
         if msg==0x0010:  # WM_CLOSE; background clicks do not dismiss
             self.dismiss(); return 0
         return self.defproc(hwnd,msg,wp,lp)
     def show(self,value):
-        if not self.hwnd:
-            self.hwnd=create_window(0x08000000|0x80|0x8,self.name,'',0x80000000,0,0,110,30,None,None,self.instance,None)
+        first=not self.hwnd
+        if first:
+            self.hwnd=create_window(0x08000000|0x80|0x8|0x80000,self.name,'',0x80000000,0,0,110,30,None,None,self.instance,None)
             if not self.hwnd: raise C.WinError(C.get_last_error())
             self.label=create_window(0,'STATIC',value,0x50000201,0,0,78,30,self.hwnd,None,self.instance,None)
             self.button=create_window(0,'BUTTON','×',0x50000000,78,0,32,30,self.hwnd,C.c_void_p(1),self.instance,None)
             if not self.label or not self.button:
                 self.hide(); raise C.WinError(C.get_last_error())
             self.value=value
+            bind(u,'SetLayeredWindowAttributes',W.BOOL,W.HWND,W.DWORD,W.BYTE,W.DWORD)(self.hwnd,0,240,2)
+            try:  # Windows 11; Windows 10 retains square corners.
+                dwm=C.WinDLL('dwmapi')
+                radius=C.c_int(2)
+                bind(dwm,'DwmSetWindowAttribute',C.c_long,W.HWND,W.DWORD,C.c_void_p,W.DWORD)(self.hwnd,33,C.byref(radius),C.sizeof(radius))
+            except OSError:
+                pass
         if value!=self.value:
             bind(u,'SetWindowTextW',W.BOOL,W.HWND,W.LPCWSTR)(self.label,value); self.value=value
         area=reminder_workarea()
@@ -248,6 +260,28 @@ class ReminderChip:
         # when it has just recreated its topmost layered windows.
         if not set_pos(self.hwnd,C.c_void_p(-1),max(l,r-122),max(t,b-42),110,30,0x0010|0x0040):
             raise C.WinError(C.get_last_error())
+        if first:
+            # Show and paint explicitly, even with the Tk dashboard withdrawn.
+            show_window(self.hwnd,4)  # SW_SHOWNOACTIVATE
+            bind(u,'UpdateWindow',W.BOOL,W.HWND)(self.hwnd)
+    def menu(self,quiet):
+        if not self.hwnd:
+            return 0
+        menu=bind(u,'CreatePopupMenu',W.HMENU)()
+        if not menu:
+            return 0
+        try:
+            append=bind(u,'AppendMenuW',W.BOOL,W.HMENU,W.UINT,C.c_size_t,W.LPCWSTR)
+            if quiet: append(menu,0,1,'现在休息')
+            append(menu,0,2,'重新计时')
+            append(menu,0,3,'关闭本次')
+            p=W.POINT(); bind(u,'GetCursorPos',W.BOOL,C.POINTER(W.POINT))(C.byref(p))
+            bind(u,'SetForegroundWindow',W.BOOL,W.HWND)(self.hwnd)
+            result=bind(u,'TrackPopupMenu',W.UINT,W.HMENU,W.UINT,C.c_int,C.c_int,C.c_int,W.HWND,C.c_void_p)(menu,0x0100|2,p.x,p.y,0,self.hwnd,None)
+            bind(u,'PostMessageW',W.BOOL,W.HWND,W.UINT,W.WPARAM,W.LPARAM)(self.hwnd,0,0,0)
+            return result
+        finally:
+            bind(u,'DestroyMenu',W.BOOL,W.HMENU)(menu)
     def hide(self):
         if self.hwnd:
             destroy_window(self.hwnd); self.hwnd=None; self.label=None; self.button=None
@@ -265,6 +299,7 @@ class Tray:
     """
     def __init__(self,app):
         self.app=app; self.hwnd=None; self.added=False; self.msg=0x8001
+        self.power_handle=None; self.display_off=False; self.display_wake=0
         self.commands=queue.SimpleQueue(); self.ready=threading.Event()
         self.closing=threading.Event(); self.last_open=0.0; self.paused=False; self.remaining=(); self.clean_available=False; self.clean_remaining=0; self.boss_available=False
         self.thread=threading.Thread(target=self.run,name='EyeBreakTray',daemon=True)
@@ -288,6 +323,8 @@ class Tray:
             registered=True
             self.hwnd=create_window(0,self.name,APP,0,0,0,0,0,None,None,self.instance,None)
             if not self.hwnd: raise C.WinError(C.get_last_error())
+            guid=(C.c_ubyte*16).from_buffer_copy(SESSION_DISPLAY_GUID)
+            self.power_handle=bind(u,'RegisterPowerSettingNotification',W.HANDLE,W.HANDLE,C.c_void_p,W.DWORD)(self.hwnd,C.byref(guid),0)
             self.notify=bind(shell,'Shell_NotifyIconW',W.BOOL,W.DWORD,C.POINTER(NID))
             self.nid=NID(); self.nid.cbSize=C.sizeof(NID); self.nid.hWnd=self.hwnd; self.nid.uID=1; self.nid.uFlags=7; self.nid.uCallbackMessage=self.msg
             self.nid.hIcon=bind(u,'LoadIconW',W.HICON,W.HINSTANCE,C.c_void_p)(None,C.c_void_p(32512)); self.nid.szTip=APP
@@ -313,12 +350,28 @@ class Tray:
             self.ready.set()
             if self.added:
                 self.notify(2,C.byref(self.nid)); self.added=False
+            if self.power_handle:
+                bind(u,'UnregisterPowerSettingNotification',W.BOOL,W.HANDLE)(self.power_handle)
             if self.hwnd:
                 destroy_window(self.hwnd); self.hwnd=None
             if registered:
                 bind(u,'UnregisterClassW',W.BOOL,W.LPCWSTR,W.HINSTANCE)(self.name,self.instance)
     def wndproc(self,hwnd,msg,wp,lp):
         try:
+            if msg==0x0218:  # WM_POWERBROADCAST
+                if wp==0x8013 and lp:  # PBT_POWERSETTINGCHANGE
+                    header=C.string_at(lp,20)
+                    if header[:16]==SESSION_DISPLAY_GUID and int.from_bytes(header[16:20],'little')==4:
+                        state=int.from_bytes(C.string_at(lp+20,4),'little')
+                        if state==0:
+                            self.display_off=True
+                        elif state==1 and self.display_off:
+                            self.display_wake+=1
+                            self.display_off=False
+                    return 1
+                if wp in (0x0007,0x0012):  # resume from sleep
+                    self.display_wake+=1
+                    return 1
             if msg==self.msg:
                 event=lp&0xffff
                 if event in (0x0202,0x0203): # left up / double click, coalesced
@@ -347,14 +400,14 @@ class Tray:
                 append(menu,1,i,label)  # disabled, snapshot when opening menu
             if self.clean_remaining: append(menu,1,120,'键盘清洁  '+str(self.clean_remaining)+' 秒')
             if self.remaining: append(menu,0x800,0,None)
-            for n,label in [(1,'打开 WinKit'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(5,'键盘清洁 60 秒'),(6,'解除键盘锁定'),(7,'ChatGPT 显示 / 隐藏'),(4,'退出 / Exit')]:
+            for n,label in [(1,'打开 WinKit'),(2,'继续 / Resume' if self.paused else '暂停 / Pause'),(3,'跳过提醒 / Skip'),(5,'键盘清洁 60 秒'),(6,'解除键盘锁定'),(7,'ChatGPT 显示 / 隐藏'),(8,'全部重新计时'),(4,'退出 / Exit')]:
                 append(menu,1 if ((n in (5,6) and not self.clean_available) or (n==5 and self.clean_remaining) or (n==6 and not self.clean_remaining) or (n==7 and not self.boss_available)) else 0,n,label)
             p=W.POINT(); bind(u,'GetCursorPos',W.BOOL,C.POINTER(W.POINT))(C.byref(p))
             bind(u,'SetForegroundWindow',W.BOOL,W.HWND)(self.hwnd)
             cmd=bind(u,'TrackPopupMenu',W.UINT,W.HMENU,W.UINT,C.c_int,C.c_int,C.c_int,W.HWND,C.c_void_p)(menu,0x0100|2,p.x,p.y,0,self.hwnd,None)
             bind(u,'PostMessageW',W.BOOL,W.HWND,W.UINT,W.WPARAM,W.LPARAM)(self.hwnd,0,0,0)
-            if cmd in (1,2,3,4,5,6,7) and not self.closing.is_set():
-                self.commands.put({1:'open',2:'pause',3:'skip',4:'quit',5:'clean',6:'unlock',7:'boss'}[cmd])
+            if cmd in (1,2,3,4,5,6,7,8) and not self.closing.is_set():
+                self.commands.put({1:'open',2:'pause',3:'skip',4:'quit',5:'clean',6:'unlock',7:'boss',8:'reset-timers'}[cmd])
         finally: bind(u,'DestroyMenu',W.BOOL,W.HMENU)(menu)
     def close(self):
         self.closing.set()
@@ -377,6 +430,7 @@ class App:
     def __init__(self,root,parent,on_quit):
         self.root=root; self.parent=parent; self.on_quit=on_quit; self.cfg=load_config(); self.overlay=Overlay(root)
         self.elapsed={q:0.0 for q in KINDS}; self.last=time.monotonic(); self.active=None; self.preview=None; self.paused=False; self.was_idle=False; self.idle=False; self.next_idle=0; self.locked_since=None; self.unlocked_at=None
+        self.quiet_kind=None; self.quiet_until=0.0; self.display_seen=0; self.queued_dark=None; self.context_requested=False; self.notice_retry_at=0.0
         self.save_job=None; self.ready=False; self.vars={}; self.color_buttons={}; self.rows={}; self.sliders={}; self.last_ui=0; self.error=''; self.overlay_failed=False; self.notice=None; self.dismiss_requested=False; self.on_clean=None; self.on_unlock=None; self.on_boss=None
         self.status=tk.StringVar(); self.preview_kind=tk.StringVar(value='look')
         self.build(); self.ready=True; self.tray=Tray(self)
@@ -499,6 +553,7 @@ class App:
             if cmd=='open': self.open_settings()
             elif cmd=='pause': self.toggle_pause()
             elif cmd=='skip': self.skip()
+            elif cmd=='reset-timers': self.reset_all()
             elif cmd=='clean' and self.on_clean: self.on_clean()
             elif cmd=='unlock' and self.on_unlock: self.on_unlock()
             elif cmd=='boss' and self.on_boss: self.on_boss()
@@ -519,16 +574,35 @@ class App:
         if self.active:
             for q in KINDS:
                 if self.elapsed[q]>=self.cfg[q+'_min']*60: self.elapsed[q]=0
-        self.preview=None; self.active=None; self.overlay.hide(); self.hide_notice()
+        self.preview=None; self.active=None; self.quiet_kind=None; self.queued_dark=None
+        self.overlay.hide(); self.hide_notice()
     def request_dismiss(self):
         self.dismiss_requested=True
+    def request_context(self):
+        self.context_requested=True
+    def do_context(self,now):
+        self.context_requested=False
+        if self.notice is None:
+            return
+        kind=(self.active or self.preview or (self.quiet_kind,))[0]
+        if kind is None: return
+        action=self.notice.menu(self.quiet_kind is not None and not (self.active or self.preview))
+        if action==1:
+            self.quiet_kind=None; self.active=(kind,now+self.cfg[kind+'_sec'])
+            self.elapsed[kind]=0
+        elif action==2:
+            self.skip(); self.reset_timer(kind)
+        elif action==3:
+            self.skip()
     def hide_notice(self):
         if self.notice is not None: self.notice.hide()
     def show_notice(self,selected,now):
         if not selected:
             self.hide_notice(); return
-        if self.notice is None: self.notice=ReminderChip(self.request_dismiss)
-        self.notice.show(fmt_reminder(selected[1]-now) if self.active else fmt(selected[1]-now))
+        self.show_chip(fmt_reminder(selected[1]-now) if self.active else fmt(selected[1]-now))
+    def show_chip(self,text):
+        if self.notice is None: self.notice=ReminderChip(self.request_dismiss,self.request_context)
+        self.notice.show(text)
     def reset_timer(self,q):
         self.elapsed[q]=0
         if self.active and self.active[0]==q: self.active=None
@@ -545,19 +619,36 @@ class App:
             if self.notice is not None: self.notice.close(); self.notice=None
         finally: self.tray.close()
     def render(self,now):
-        selected=(self.active or self.preview) if self.locked_since is None else None
-        if selected and not self.overlay_failed:
+        if self.locked_since is not None or self.tray.display_off:
+            self.overlay.hide(); self.hide_notice(); return
+        selected=self.active or self.preview
+        if not selected or self.overlay_failed:
+            self.overlay.hide()
+        else:
             try:
-                # Only a preview fades out at its deadline. The real reminder
-                # stays visible until the user dismisses it.
+                # Real reminders stay visible; only preview fades on expiry.
                 remaining=max(0,selected[1]-now)
                 self.overlay.show(self.cfg,selected[0],max(0.65,remaining) if self.active else remaining)
-                self.show_notice(selected,now)
             except Exception:
-                self.overlay.hide(); self.hide_notice(); self.overlay_failed=True; self.error='提醒显示失败，已关闭光晕，详见 EyeBreak-error.log'
-                try: (BASE/'EyeBreak-error.log').write_text(traceback.format_exc(),encoding='utf-8')
-                except OSError: pass
-        else: self.overlay.hide(); self.hide_notice()
+                self.overlay.hide()
+                self.overlay_failed=True
+                self.error='光晕显示失败'
+                self.log_render_error()
+        if not selected and (not self.quiet_kind or self.paused):
+            self.hide_notice()
+        elif now>=self.notice_retry_at:
+            try:
+                if selected: self.show_notice(selected,now)
+                else:
+                    q=self.quiet_kind
+                    self.show_chip('下次 '+fmt(self.cfg[q+'_min']*60-self.elapsed[q]))
+            except Exception:
+                self.hide_notice()
+                self.notice_retry_at=now+1
+                self.log_render_error()
+    def log_render_error(self):
+        try: (BASE/'EyeBreak-error.log').write_text(traceback.format_exc(),encoding='utf-8')
+        except OSError: pass
     def update_dashboard(self,now):
         for q,(dot,clock,info,bar,item,desc) in self.rows.items():
             period=self.cfg[q+'_min']*60; remaining=max(0,period-self.elapsed[q]); color=self.cfg[q+'_color']; selected=self.active or self.preview
@@ -581,7 +672,13 @@ class App:
         if self.dismiss_requested:
             self.dismiss_requested=False; self.skip()
         now=time.monotonic(); dt=max(0,now-self.last); self.last=now
+        if self.context_requested:
+            self.do_context(now)
+            # Time spent with the menu open cannot jump the next countdown.
+            now=time.monotonic(); dt=0; self.last=now
         resumed=False
+        screen_wake=self.tray.display_wake!=self.display_seen
+        self.display_seen=self.tray.display_wake
         if now>=self.next_idle:
             self.next_idle=now+1
             if not desktop_available():
@@ -607,15 +704,28 @@ class App:
         self.was_idle=reset_due
         if self.locked_since is not None:
             self.preview=None
-        if self.idle or resumed or dt>5:
+        # A slow UI tick is not a pause. An observed lock or system resume is.
+        if self.idle or resumed or screen_wake:
             dt=0
         if self.preview and now>=self.preview[1]: self.preview=None
+        if (resumed or screen_wake) and not self.tray.display_off and self.locked_since is None:
+            self.quiet_until=now+WAKE_QUIET_SECONDS
+            if self.active or self.queued_dark:
+                self.quiet_kind=self.active[0] if self.active else self.queued_dark
+                self.elapsed[self.quiet_kind]=0
+                self.active=None; self.queued_dark=None; dt=0
         if not self.paused and not self.idle and not self.active and not self.preview:
             for q in KINDS:
                 if self.enabled(q): self.elapsed[q]=min(self.cfg[q+'_min']*60,self.elapsed[q]+dt)
             due=[q for q in KINDS if self.enabled(q) and self.elapsed[q]>=self.cfg[q+'_min']*60]
             if due:
-                q=due[-1]; self.active=(q,now+self.cfg[q+'_sec']); self.elapsed[q]=0
+                q=due[-1]
+                if self.tray.display_off:
+                    self.queued_dark=q
+                elif now<self.quiet_until:
+                    self.quiet_kind=q; self.elapsed[q]=0
+                else:
+                    self.quiet_kind=None; self.active=(q,now+self.cfg[q+'_sec']); self.elapsed[q]=0
                 # Other due reminders retain zero remaining and run after this break.
         self.render(now)
         if now-self.last_ui>=0.2:

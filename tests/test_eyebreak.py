@@ -10,7 +10,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "EyeBreak" / "EyeBreak.pyw"
 
 def build_app(clock, desktop, idle):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-    wanted = {"App", "fmt", "fmt_reminder", "DEFAULT", "KINDS", "LOCK_RESET_SECONDS", "TEXT", "BG"}
+    wanted = {"App", "fmt", "fmt_reminder", "DEFAULT", "KINDS", "LOCK_RESET_SECONDS", "WAKE_QUIET_SECONDS", "TEXT", "BG"}
     body = []
     for node in tree.body:
         if getattr(node, "name", None) in wanted:
@@ -27,6 +27,12 @@ def build_app(clock, desktop, idle):
     app.enabled = lambda q: q == "look"
     app.elapsed = dict.fromkeys(ns["KINDS"], 0.0)
     app.root, app.overlay, app.notice = Mock(), Mock(), Mock()
+    app.tray=SimpleNamespace(display_off=False,display_wake=0)
+    app.quiet_kind=app.queued_dark=None
+    app.quiet_until=app.notice_retry_at=0.0
+    app.display_seen=0
+    app.context_requested=False
+    app.log_render_error=Mock()
     app.update_dashboard = Mock()
     app.last = app.last_ui = clock[0]
     app.active = app.preview = app.locked_since = app.unlocked_at = None
@@ -107,7 +113,7 @@ class EyeBreakReminderTests(unittest.TestCase):
         self.advance(1)
         self.assertEqual(self.app.elapsed["look"], 41)
 
-    def test_long_lock_resets_cycle_and_restores_pending_reminder(self):
+    def test_long_lock_resets_cycle_and_replaces_pending_overlay_with_chip(self):
         self.trigger()
         self.app.elapsed["blink"] = 25
         self.desktop[0] = False
@@ -118,8 +124,75 @@ class EyeBreakReminderTests(unittest.TestCase):
         self.desktop[0] = True
         self.advance(1)
         self.assertEqual(self.app.elapsed["blink"], 0)
-        self.assertIsNotNone(self.app.active)
-        self.app.notice.show.assert_called_with("-02:59")
+        self.assertIsNone(self.app.active)
+        self.app.notice.show.assert_called_with("下次 01:00")
+
+    def test_slow_ui_tick_triggers_crossed_deadline_without_input_focus(self):
+        self.app.elapsed["look"]=57
+        self.advance(7)
+        self.assertEqual(self.app.active[0],"look")
+        self.app.notice.show.assert_called_with("00:02")
+
+    def test_unlock_near_due_is_quiet_then_normal_next_round(self):
+        self.app.elapsed["look"]=59
+        self.desktop[0]=False
+        self.advance(1)
+        self.desktop[0]=True
+        self.advance(1)
+        self.advance(1)
+        self.assertIsNone(self.app.active)
+        self.app.notice.show.assert_called_with("下次 01:00")
+        self.app.overlay.show.assert_not_called()
+        for _ in range(60):
+            self.advance(1)
+        self.assertEqual(self.app.active[0], "look")
+        self.app.overlay.show.assert_called()
+
+    def test_display_wake_without_lock_defers_glow_and_x_does_not_reset(self):
+        self.app.tray.display_off=True
+        self.app.elapsed["look"]=59
+        self.advance(1)
+        self.app.overlay.show.assert_not_called()
+        self.app.notice.show.assert_not_called()
+        self.app.tray.display_off=False
+        self.app.tray.display_wake+=1
+        self.advance(1)
+        self.app.notice.show.assert_called_with("下次 01:00")
+        for _ in range(6): self.advance(1)
+        self.app.request_dismiss()
+        self.advance(1)
+        self.assertIsNone(self.app.quiet_kind)
+        self.assertEqual(self.app.elapsed["look"],7)
+
+    def test_right_click_reset_and_rest(self):
+        self.app.quiet_kind="look"
+        self.app.elapsed["look"]=30
+        self.app.notice.menu.return_value=2
+        self.app.request_context()
+        self.advance(1)
+        self.assertEqual(self.app.elapsed["look"],0)
+        self.assertIsNone(self.app.quiet_kind)
+        self.app.quiet_kind="look"
+        self.app.notice.menu.return_value=1
+        self.app.request_context()
+        self.advance(1)
+        self.assertEqual(self.app.active[0],"look")
+        self.app.overlay.show.assert_called()
+
+    def test_notice_paints_even_if_overlay_fails_without_clicking_foreground(self):
+        self.app.overlay.show.side_effect=OSError("glow unavailable")
+        self.trigger()
+        self.app.notice.show.assert_called_once()
+        self.assertTrue(self.app.overlay_failed)
+
+    def test_transient_notice_failure_retries_without_foreground_click(self):
+        self.app.notice.show.side_effect=[OSError("native window temporarily unavailable"),None]
+        self.app.elapsed["look"]=59
+        self.advance(1)
+        self.app.notice.hide.assert_called()
+        self.advance(1)
+        self.assertEqual(self.app.notice.show.call_count,2)
+        self.app.notice.show.assert_called_with("00:01")
 
     def test_preview_still_expires_without_advancing_an_active_break(self):
         self.app.preview = ("look", 101.0)

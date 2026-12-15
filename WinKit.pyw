@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WinKit 0.3.7 - EyeBreak + TimeTrace, one Windows dashboard."""
+"""WinKit 0.3.8 - EyeBreak + TimeTrace, one Windows dashboard."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import traceback
 
-VERSION = "0.3.7"
+VERSION = "0.3.8"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".winkit"
 WIN = os.name == "nt"
@@ -84,20 +84,11 @@ class App:
         root.geometry(f"{min(1240,root.winfo_screenwidth()-40)}x{min(790,root.winfo_screenheight()-90)}")
         root.minsize(960,620)
         root.configure(bg=BG)
-        style=ttk.Style(root); style.theme_use("clam")
-        style.configure(".",background=BG,foreground=FG,fieldbackground=PANEL,font=("Microsoft YaHei UI",9))
-        style.configure("TButton",background=PANEL,padding=(8,4))
-        style.map("TButton",background=[("active","#354559")])
-        style.configure("Treeview",background=PANEL,fieldbackground=PANEL,foreground=FG,rowheight=25)
-        style.configure("Treeview.Heading",background="#293345",foreground=FG)
-        style.map("Treeview",background=[("selected","#364d58")])
-        style.configure("TCombobox",fieldbackground=PANEL,foreground=FG)
-        style.map("TCombobox",fieldbackground=[("readonly",PANEL)],foreground=[("readonly",FG)])
-        header=ttk.Frame(root,padding=(14,8)); header.pack(fill="x")
-        ttk.Label(header,text="WinKit",font=("Segoe UI",20,"bold")).pack(side="left")
-        ttk.Label(header,text="  "+VERSION,foreground=MUTED).pack(side="left")
+        self.dashboard_style(root)
+        header=ttk.Frame(root,padding=(14,7)); header.pack(fill="x")
+        ttk.Label(header,text="WinKit",font=("Segoe UI",14,"bold")).pack(side="left")
         self.button(header,"退出",self.close).pack(side="right")
-        self.button(header,"隐藏到托盘",self.hide).pack(side="right",padx=8)
+        self.button(header,"隐藏到托盘",self.hide).pack(side="right",padx=6)
         self.body=ttk.Frame(root,padding=(8,0,8,8)); self.body.pack(fill="both",expand=True)
         self.body.rowconfigure(0,weight=1)
         self.panel_visible={"eye":True,"time":True}
@@ -123,8 +114,31 @@ class App:
         root.protocol("WM_DELETE_WINDOW",self.hide)
         root.after(1000,self.tick)
 
+    @staticmethod
+    def dashboard_style(root):
+        style=ttk.Style(root)
+        style.theme_use("clam")
+        edge="#303b4a"
+        style.configure(".",background=BG,foreground=FG,fieldbackground=PANEL,
+                        bordercolor=edge,lightcolor=edge,darkcolor=edge,font=("Microsoft YaHei UI",9))
+        style.configure("TButton",background=PANEL,padding=(9,4),width=0,
+                        borderwidth=0,relief="flat",focuscolor=ACCENT)
+        style.map("TButton",background=[("pressed","#243441"),("active","#354559")])
+        style.configure("Period.Toolbutton",padding=(9,4),background=PANEL,foreground=MUTED)
+        style.map("Period.Toolbutton",background=[("selected","#334e49"),("active","#354559")],
+                  foreground=[("selected",FG),("active",FG)],relief=[("selected","flat")])
+        style.configure("Treeview",background=PANEL,fieldbackground=PANEL,foreground=FG,
+                        rowheight=max(24,root.winfo_pixels("13p")+7),borderwidth=0)
+        style.configure("Treeview.Heading",background="#253040",foreground=FG,relief="flat",padding=(3,3))
+        style.map("Treeview.Heading",background=[("active","#303b4a")])
+        style.map("Treeview",background=[("selected","#364d58")],foreground=[("selected",FG)])
+        style.configure("Vertical.TScrollbar",background="#354559",troughcolor=PANEL,arrowcolor=MUTED)
+        style.configure("TEntry",fieldbackground=PANEL,foreground=FG,insertcolor=FG,padding=4)
+        style.configure("TCombobox",fieldbackground=PANEL,foreground=FG,arrowcolor=FG)
+        style.map("TCombobox",fieldbackground=[("readonly",PANEL)],foreground=[("readonly",FG)])
+
     def button(self,parent,text,command):
-        return ttk.Button(parent,text=text,command=command)
+        return ttk.Button(parent,text=text,command=command,cursor="hand2")
 
     def hide(self):
         self.eye.hide_settings()
@@ -168,47 +182,71 @@ class App:
         return start,(start.replace(day=28)+dt.timedelta(days=4)).replace(day=1)
 
     def timeline(self,p):
-        ttk.Label(p,text="TimeTrace",font=("Segoe UI",19,"bold")).pack(anchor="w")
-        self.trace_state=tk.StringVar(value="记录中 · 空闲 3 分钟后不计")
-        ttk.Label(p,textvariable=self.trace_state,foreground=MUTED).pack(anchor="w",pady=(0,5))
+        head=ttk.Frame(p); head.pack(fill="x",pady=(4,8))
+        ttk.Label(head,text="TimeTrace",font=("Segoe UI",16,"bold")).pack(side="left")
+        self.trace_btn=self.button(head,"暂停统计",self.toggle_trace)
+        self.trace_btn.pack(side="right")
+        self.trace_state=tk.StringVar(value="记录中")
+        ttk.Label(head,textvariable=self.trace_state,foreground=ACCENT).pack(side="left",padx=10)
+
         controls=ttk.Frame(p); controls.pack(fill="x")
-        self.trace_btn=self.button(controls,"暂停统计",self.toggle_trace); self.trace_btn.pack(side="right")
         self.trace_mode=tk.StringVar(value="日")
         for mode in ("日","周","月"):
-            ttk.Radiobutton(controls,text=mode,value=mode,variable=self.trace_mode,command=self.trace_view).pack(side="left",padx=3)
-        dates=ttk.Frame(p); dates.pack(fill="x",pady=(6,3))
+            ttk.Radiobutton(controls,text=mode,value=mode,variable=self.trace_mode,
+                            style="Period.Toolbutton",command=self.trace_view).pack(side="left",padx=(0,1))
+        dates=ttk.Frame(controls); dates.pack(side="right")
         self.trace_date=tk.StringVar(value=dt.date.today().isoformat())
         self.button(dates,"‹",lambda:self.trace_move(-1)).pack(side="left")
-        entry=ttk.Entry(dates,textvariable=self.trace_date,width=12); entry.pack(side="left",padx=4)
+        entry=ttk.Entry(dates,textvariable=self.trace_date,width=12,justify="center")
+        entry.pack(side="left",padx=3)
         entry.bind("<Return>",lambda _:self.trace_view())
         self.button(dates,"›",lambda:self.trace_move(1)).pack(side="left")
-        self.button(dates,"今天",self.trace_today).pack(side="left",padx=6)
+        self.button(dates,"今天",self.trace_today).pack(side="left",padx=(6,0))
+
+        summary=ttk.Frame(p); summary.pack(fill="x",pady=(9,4))
         self.trace_summary=tk.StringVar()
-        ttk.Label(p,textvariable=self.trace_summary,font=("Microsoft YaHei UI",13,"bold"),wraplength=470).pack(anchor="w",pady=4)
-        filters=ttk.Frame(p); filters.pack(fill="x")
-        self.trace_filter_label=tk.StringVar(value="全部应用")
-        ttk.Label(filters,textvariable=self.trace_filter_label,foreground=ACCENT).pack(side="left")
-        self.button(filters,"全部应用",self.trace_clear_filter).pack(side="right")
-        self.trace_chart=tk.Canvas(p,bg=PANEL,highlightthickness=0,height=150)
-        self.trace_chart.pack(fill="x",pady=(0,5))
-        self.trace_bars=[]; self.trace_strip=[]; self.trace_chart.bind("<Configure>",lambda _:self.draw_trace_chart())
-        ttk.Label(p,text="应用排行 · 点击查看趋势",font=("Microsoft YaHei UI",10,"bold")).pack(anchor="w",pady=(2,2))
-        self.trace_apps=self.trace_table(p,("app","current","share","prev"),("应用","时长","占比","上期"),(175,95,70,90),6)
+        self.trace_comparison=tk.StringVar()
+        ttk.Label(summary,textvariable=self.trace_summary,font=("Segoe UI",15,"bold")).pack(side="left")
+        ttk.Label(summary,textvariable=self.trace_comparison,foreground=MUTED).pack(side="left",padx=10)
+        filters=ttk.Frame(p); filters.pack(fill="x",pady=(0,5))
+        self.trace_range=tk.StringVar()
+        ttk.Label(filters,textvariable=self.trace_range,foreground=MUTED).pack(side="left")
+        self.trace_filter_label=tk.StringVar()
+        self.clear_button=self.button(filters,"全部应用",self.trace_clear_filter)
+        self.clear_button.pack(side="right")
+        ttk.Label(filters,textvariable=self.trace_filter_label,foreground=ACCENT,anchor="e").pack(
+            side="right",fill="x",expand=True,padx=6)
+        self.trace_chart=tk.Canvas(p,bg=PANEL,highlightthickness=0,height=136)
+        self.trace_chart.pack(fill="x")
+        self.trace_bars=[]; self.trace_strip=[]
+        self.trace_chart.bind("<Configure>",lambda _:self.draw_trace_chart())
+
+        # Reserve both tables even on short screens. Each scrolls independently.
+        self.trace_note=tk.StringVar()
+        ttk.Label(p,textvariable=self.trace_note,foreground=MUTED).pack(side="bottom",anchor="w",pady=2)
+        tables=ttk.Frame(p); tables.pack(fill="both",expand=True)
+        tables.columnconfigure(0,weight=1)
+        for i,title in enumerate(("应用排行","时间轴")):
+            tables.rowconfigure(2*i+1,weight=1,uniform="history")
+            ttk.Label(tables,text=title,font=("Microsoft YaHei UI",10,"bold")).grid(
+                row=2*i,column=0,sticky="w",pady=(6,3))
+        self.trace_apps=self.trace_table(tables,("app","current","share","prev"),
+            ("应用","时长","占比","上期"),(155,90,65,90),1)
         self.trace_apps.configure(selectmode="browse")
         self.trace_apps.bind("<<TreeviewSelect>>",self.trace_select_app)
-        ttk.Label(p,text="使用时间轴 · 最近 300 段",font=("Microsoft YaHei UI",10,"bold")).pack(anchor="w",pady=(7,2))
-        self.trace_times=self.trace_table(p,("start","end","app","duration"),("开始","结束","应用","时长"),(115,115,135,75),5)
-        self.trace_note=tk.StringVar()
-        ttk.Label(p,textvariable=self.trace_note,foreground=MUTED,wraplength=470).pack(anchor="w",pady=4)
+        self.trace_times=self.trace_table(tables,("start","end","app","duration"),
+            ("开始","结束","应用","时长"),(115,115,105,75),3)
         self.trace_view()
 
-    def trace_table(self,p,cols,labels,widths,height):
-        box=ttk.Frame(p); box.pack(fill="both",expand=True)
-        tree=ttk.Treeview(box,columns=cols,show="headings",height=height)
+    def trace_table(self,p,cols,labels,widths,row):
+        box=ttk.Frame(p); box.grid(row=row,column=0,sticky="nsew")
+        tree=ttk.Treeview(box,columns=cols,show="headings",height=1)
         scrollbar=ttk.Scrollbar(box,orient="vertical",command=tree.yview)
         tree.configure(yscrollcommand=scrollbar.set)
         for key,label,width in zip(cols,labels,widths):
-            tree.heading(key,text=label); tree.column(key,width=width,minwidth=55,stretch=True)
+            align="w" if key=="app" else "center"
+            tree.heading(key,text=label,anchor=align)
+            tree.column(key,width=width,minwidth=55,anchor=align,stretch=True)
         tree.pack(side="left",fill="both",expand=True); scrollbar.pack(side="right",fill="y")
         return tree
 
@@ -240,7 +278,7 @@ class App:
         self.trace=not self.trace
         self.trace_previous=None; self.trace_segment=None
         self.trace_btn.configure(text="暂停统计" if self.trace else "继续统计")
-        self.trace_state.set("记录中 · 空闲 3 分钟后不计" if self.trace else "已暂停 · 不记录")
+        self.trace_state.set("记录中" if self.trace else "已暂停")
         self.db.commit(); self.trace_view()
 
     def trace_sample(self,name,mono,wall):
@@ -293,7 +331,7 @@ class App:
         plot_h=max(1,bottom-top)
         maximum=max(1,max(max(sum(parts.values()),prior or 0) for _,parts,prior in bars))
         dx=span/len(bars)
-        cv.create_text(8,6,anchor="nw",fill=FG,text="彩色：本期应用  ━ 灰线：上期")
+        cv.create_text(8,6,anchor="nw",fill=FG,text="本期按应用分色   ━ 上期")
         cv.create_text(right,6,anchor="ne",fill=MUTED,text=format_time(maximum))
         if day_mode:
             cv.create_rectangle(left,27,right,38,fill="#303b4a",outline="")
@@ -379,7 +417,7 @@ class App:
     def trace_view(self):
         try: day=dt.date.fromisoformat(self.trace_date.get())
         except ValueError:
-            self.trace_summary.set("日期格式：YYYY-MM-DD"); return
+            self.trace_note.set("日期格式：YYYY-MM-DD"); return
         mode=self.trace_mode.get(); a,b=self.period_bounds(day,mode)
         pa,pb=self.period_bounds(a-dt.timedelta(days=1),mode)
         bounds=(a.isoformat(),b.isoformat()); previous=(pa.isoformat(),pb.isoformat())
@@ -394,8 +432,11 @@ class App:
         today=dt.date.today()
         past_text=format_time(prior) if has_past else "无记录"
         comparison=f" · 环比 {(total-prior)/prior:+.1%}" if has_current and has_past and prior>0 and b<=today else ""
-        self.trace_summary.set(f"{a} ~ {b-dt.timedelta(days=1)}\n本期 {format_time(total) if has_current else '无记录'}   上期 {past_text}{comparison}")
-        self.trace_filter_label.set("全部应用" if app is None else f"{app} · 单应用趋势")
+        self.trace_range.set(str(a) if mode=="日" else f"{a} 至 {b-dt.timedelta(days=1)}")
+        self.trace_summary.set(format_time(total) if has_current else "无记录")
+        self.trace_comparison.set(f"上期 {past_text}{comparison}")
+        self.trace_filter_label.set(app or "")
+        self.clear_button.state(["disabled" if app is None else "!disabled"])
         names=set(current)|set(past)
         if app is not None: names.add(app)
         rows=[(name,format_time(current[name]) if name in current else "—",
@@ -428,10 +469,10 @@ class App:
                 self.trace_bars.append((label,parts,sum(previous_parts.values()) if previous_parts else None))
         self.draw_trace_chart()
         coverage=self.trace_coverage(bounds,app)
-        note="同色对应同应用；空白表示无记录（非物理亮屏时长）"
-        if total-coverage>1: note+=" · 旧记录仅有日汇总，缺少时间戳"
-        if a<=today<b: note+=" · 本期未结束，上期为全量"
-        self.trace_note.set(note)
+        notes=[]
+        if total-coverage>1: notes.append("部分旧记录仅有日汇总")
+        if a<=today<b: notes.append("本期未结束，上期为全量")
+        self.trace_note.set(" · ".join(notes))
 
     def replace_app_rows(self,rows):
         tree=self.trace_apps
